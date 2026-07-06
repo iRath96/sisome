@@ -1,0 +1,297 @@
+# SiSoMe — Single-Source Metal: Design
+
+## Vision
+
+GPU code should live next to the CPU code that launches it, in the same C++
+file, with the same types, sharing state the way the rest of the language
+shares state: **lexical capture**. No shader strings, no reflection APIs, no
+`setUniform("mvp", ...)` — a kernel is a lambda, and binding is what capture
+already means:
+
+```cpp
+sm::device dev;
+sm::buffer<float> a = dev.upload(xs);
+sm::buffer<float> b = dev.upload(ys);
+sm::buffer<float> out = dev.alloc<float>(N);
+float scale = 2.5f;
+
+auto saxpy = dev.kernel([=](sm::uint i) {
+    out[i] = scale * a[i] + b[i];
+});
+dev.dispatch(saxpy, N);
+```
+
+This is the same single-source model as SYCL/CUDA, built for Metal, with the
+whole toolchain small enough to read in an afternoon.
+
+## The capture contract
+
+Only by-value capture is legal. A closure is a value snapshot, which is
+exactly what a GPU dispatch needs:
+
+| Captured thing                          | Becomes                              |
+|-----------------------------------------|--------------------------------------|
+| `sm::buffer<T>`                         | `device T*` at a `[[buffer(n)]]` slot |
+| `sm::texture2d`                         | `[[texture(n)]]`, access inferred from use |
+| `sm::sampler`                           | cached `MTLSamplerState` at `[[sampler(n)]]` |
+| scalars, `sm::float2/3/4`, `sm::floatNxM` | field in one aligned constants blob |
+| user POD structs                        | constants blob field + MSL struct def |
+| `std::vector`, references, `this`, etc. | scan-time error with a targeted hint  |
+
+Because captures snapshot at lambda creation, per-frame values are handled by
+*re-creating the lambda each iteration* — closure construction is free, the
+compiled pipeline is cached by call site, and only the constant bytes are
+re-extracted per dispatch.
+
+## Architecture
+
+There is no runtime magic. A build-time source transform produces the GPU
+half; a small runtime glues the halves together:
+
+```
+                 ┌─► tools/sisome_scan.py (clang -ast-dump=json)
+                 │      ├─► shaders.metal ─► xcrun metal/metallib ─► <exe>.metallib
+main.cpp ────────┤      └─► sisome.gen.h  (kernel descriptors: closure layout,
+                 │                          capture table, entry names)
+                 └─► clang++ main.cpp  -include sisome.gen.h ─► executable
+                                                  │
+                        runtime matches call sites, binds captures ◄┘
+```
+
+### 1. Finding kernels (`sisome_scan.py`)
+
+The scanner runs `clang++ -Xclang -ast-dump=json` on the *same translation
+unit* the host compiler builds, and walks the JSON for
+`CXXMemberCallExpr` nodes calling `kernel` on an `sm::device`. One subtlety:
+clang emits source locations differentially (file/line omitted when unchanged
+since the previously printed location), so the tree is walked once in document
+order to materialize absolute locations.
+
+`include/sisome.hpp` is deliberately **Metal-free** — all Metal work lives
+behind non-template member functions compiled once in `src/sisome_impl.cpp`.
+The scanner and the host compiler therefore parse *identical* code; there is
+no `#ifdef DEVICE_PASS` divergence, which is the classic source of drift in
+two-pass single-source systems.
+
+### 2. Closure layout — the make-or-break piece
+
+Captured variables live in an anonymous closure object whose members cannot
+be named from outside. But the closure's `CXXRecordDecl` in the AST lists one
+`FieldDecl` per capture *in layout order*, and the allowed capture types are
+plain scalars and single-pointer `sm::buffer` handles — so natural size/align
+rules reproduce clang's record layout exactly. The scanner emits a per-call-site
+descriptor:
+
+```cpp
+{ ::sm::detail::CaptureKind::Buffer, 0u,  0u, ...  "out"   },  // closure offset 0 → slot 0
+{ ::sm::detail::CaptureKind::Scalar, 8u,  ... 4u,  "scale" },  // offset 8, 4 bytes → constants
+```
+
+At dispatch the runtime reads the closure's raw bytes through this table:
+buffer handles are bound at their slots, scalars are packed into one blob for
+`setBytes`. Two guards keep this honest:
+
+* `sm::buffer` is `static_assert`ed to stay a single trivially-copyable pointer;
+* `device::kernel()` checks `sizeof(F)` against the scanner's computed closure
+  size and throws on any mismatch, so layout drift fails loudly, not silently.
+
+### 3. Call-site correlation
+
+`device::kernel()` takes a defaulted `std::source_location`. Both compiles see
+identical source within one build, so the runtime matches the location against
+the scanner-recorded line *range* of each `dev.kernel(...)` call expression
+(ranges must not overlap; the scanner rejects two kernels sharing a line).
+
+### 4. Transpiling the body
+
+The lambda body's AST is pretty-printed as MSL. References to captured
+variables arrive as `DeclRefExpr`s to the *original* outer declarations, so a
+decl-id map classifies each name: buffer capture → parameter name, scalar
+capture → `sm_c.<name>`, locals/thread-index → verbatim. The supported subset
+today: arithmetic, comparisons, assignments, `if`/`for`/`while`/`do`,
+locals, casts, buffer indexing, a whitelist of `<cmath>`-style calls mapped to
+Metal builtins — and calls to **plain functions defined in the same file**,
+which are transpiled transitively on first use. No `SM_FUNC` annotation turned
+out to be needed: the scanner owns the whole AST, so "you called it from a
+kernel and it lives in this file" is marker enough. Helpers take value
+parameters, may call each other, and stay ordinary host functions too (which
+is what keeps `dispatch_cpu` working). Recursion is rejected at scan time —
+GPUs can't recurse anyway.
+
+Everything else is a scan-time error carrying the source line and a
+suggestion (e.g. by-reference capture → "capture by value", `std::vector`
+capture → "upload to an sm::buffer first", a helper touching a global →
+"pass it as a parameter"). Owning the AST is what makes these diagnostics
+possible.
+
+### 5. Vector types: clang's `ext_vector_type` IS the Metal vector model
+
+`sm::float2/3/4` (and int/uint variants) are typedefs over
+`__attribute__((ext_vector_type(N)))` — the same clang machinery MSL's own
+vectors are built on. That buys, with zero wrapper code:
+
+* identical componentwise operators and scalar broadcasts on host and device
+  (broadcasts surface as explicit `VectorSplat` casts in the AST, which the
+  transpiler renders as `float3(x)`);
+* `.xyzw` swizzles as lvalues on the host, transpiled verbatim — with one
+  wrinkle: clang's JSON serializer omits the swizzle name from
+  `ExtVectorElementExpr`, so the scanner recovers it by slicing the accessor
+  token out of the source text via the node's end offset;
+* identical layout: `float3` is 16 bytes/16-aligned on both sides, so vectors
+  cross the boundary by memcpy, in closures and in buffers alike.
+
+`sm::dot/cross/length/normalize/...` have real host implementations in the
+header; inside kernels the transpiler maps the calls by name onto Metal
+builtins. Shaders are compiled with `-fno-fast-math` so both sides compute
+the same values — the particles example is bit-exact across 60 simulated
+frames on 100k particles.
+
+User POD structs work in captures and as buffer elements: the scanner finds
+the `CXXRecordDecl` in the same TU, checks clang's own `isPOD` verdict (which
+also implicitly rejects nested `sm::buffer` members), computes the layout with
+the same natural alignment rules, and emits an MSL mirror of the struct
+definition, dependencies first.
+
+Matrices (`sm::float2x2/3x3/4x4`) are POD structs of column vectors —
+column-major with sizes/alignments identical to MSL's `floatNxM`, so they ride
+the same constants-blob path as everything else. Host code gets `operator*`
+(mat×vec, mat×mat), `operator[]`, and `transpose()`; inside kernels the
+transpiler recognizes these sm:: operators and emits them verbatim, where they
+resolve to MSL's builtin matrix ops. Shaders and host targets are both built
+with `-fno-fast-math` / `-ffp-contract=off`, so the two sides compute
+op-for-op comparable results (the particles demo is bit-exact; the raymarcher
+agrees to ~1e-4, the residue being library `sqrt` ULP differences).
+
+### 6. Textures: usage-inferred access and lazy coherence
+
+`sm::texture2d` is always float4-valued (mirroring MSL's `texture2d<float>`,
+where the pixel format is a creation-time property, not a type). The scanner
+transpiles the body *before* emitting the kernel signature, so it knows which
+methods each captured texture actually saw: `.sample`/`.read` → `access::sample`,
+`.write` → `access::write`, read+write → `access::read_write`, and
+sample+write → a scan-time error (Metal forbids it; use two textures).
+`sm::sampler` is a POD config; the runtime materializes it into a cached
+`MTLSamplerState` from the captured bytes at dispatch.
+
+Textures keep a CPU-side texel mirror with two dirty flags, synced lazily in
+whichever direction is stale: a GPU dispatch that reads a host-written texture
+uploads it first; host-side `read`/`sample`/`write` (i.e. `dispatch_cpu`)
+pull GPU-written texels down on first touch. The host `sample()` implements
+nearest/bilinear with clamp/repeat addressing to match Metal's sampling
+math — exact except for the GPU's ~8-bit subtexel weight quantization; the
+texture example's max CPU/GPU deviation is 1/512, exactly that envelope.
+
+### 7. Rendering: pipelines are lambda pairs
+
+`dev.pipeline(vertexLambda, fragmentLambda)` reuses the entire kernel
+machinery twice: each lambda gets its own capture table, constants blob, and
+binding slots (vertex and fragment stages have separate namespaces in Metal).
+The vertex lambda is `(sm::uint vid) -> V`; the fragment lambda `(V in) ->
+sm::float4`. `V` is an ordinary POD struct — by convention its
+`sm::float4 position` field becomes the `[[position]]` clip-space output, and
+every other field is rasterizer-interpolated. `dev.draw(pipe, target, n,
+clear)` rasterizes a triangle list into any `sm::texture2d` (which then flows
+through the usual texture coherence — `read_texture`, `present`, sampling in
+a later pass all just work).
+
+There is no `draw_cpu` (a software rasterizer is out of scope), but the
+lambdas stay host-callable — the triangle example builds a tiny CPU reference
+rasterizer *out of the same lambdas* (vertex → screen positions, barycentric
+interpolation, fragment → color) and matches the GPU to ~1e-7 away from
+triangle edges.
+
+`sm::window` presents: an 80-line Objective-C++ shim (the only ObjC++ in the
+project) owns an NSWindow + CAMetalLayer and pumps events; `present()` hands
+the drawable to the C++ runtime, which scale-blits the RGBA32Float target
+onto it with an internal compute kernel compiled from source at first use.
+Render offscreen, `win.present(dev, target)`, done.
+
+### 8. Hot reload: the GPU program text is fluid, the closure ABI is frozen
+
+Two facts make it work: Metal compiles MSL source at runtime, and every
+dispatch/draw already resolves through a descriptor indirection. The scanner
+bakes a `ReloadInfo` into the generated header — paths to the generated MSL
+and a binding-table manifest, plus its own full command line. Then
+`dev.poll_reload()`, called once per frame:
+
+1. Source file mtime changed → re-run the scanner as a subprocess (scan
+   errors keep the current shaders and print the diagnostic).
+2. Generated files changed → recompile the MSL in-process via
+   `newLibrary(source)` and validate each kernel/pipeline **by ordinal**
+   against the baked descriptors using a layout fingerprint (closure size +
+   per-capture kind/offset/slot/size).
+3. Fingerprint matches → swap in a shadow descriptor (new entry name, new
+   texture-access flags, new library) and drop the cached PSO. Mismatch —
+   i.e. the capture list changed, which the frozen host binary cannot
+   express — prints "captures changed — rebuild" and keeps the last built
+   version. Nothing ever binds garbage.
+
+The per-frame-lambda idiom makes the swap invisible: the next dispatch simply
+finds the new pipeline behind the same descriptor. `dispatch_cpu` keeps
+running the old machine code during a reload session — the one asymmetry.
+
+### 9. The free superpower: CPU execution
+
+The lambda is ordinary C++ and `sm::buffer::operator[]` works on the host
+(unified memory, shared storage mode), so **the identical closure runs on the
+CPU** via `dev.dispatch_cpu(k, n)`. Shader debugging becomes printf-and-
+unit-test territory; the basic example validates GPU output against CPU
+output of the same closure.
+
+## Decisions made
+
+* **metal-cpp over Objective-C++** — pure C++ everywhere; fetched via CMake
+  `FetchContent`, pinned to the `metal-cpp_27` branch.
+* **CMake custom-command chain over a driver CLI** — `sisome_add_executable()`
+  in `cmake/sisome.cmake` wires scan → metal → metallib → host compile; the
+  generated header is force-included (`-include`) so user sources stay clean.
+* **JSON AST dump over libTooling (for now)** — zero LLVM build dependency and
+  fast iteration. The scanner is ~600 lines of Python. The known ceiling:
+  computing layouts *ourselves* only works while captures are scalars and
+  single-pointer handles. When captures grow to nested user structs, move to
+  libTooling and ask `ASTContext::getASTRecordLayout()` for the truth. The
+  `sizeof` runtime check means outgrowing the ceiling is detected, not silent.
+* **Metallib discovery by convention** — `<executable>.metallib` next to the
+  binary, overridable via `sm::device{path}`.
+* **One translation unit per executable** — it's the project name. Multi-TU
+  is a registry-merge away if ever needed.
+
+## Current limitations (deliberate MVP cuts)
+
+* Compute kernels: 1-D grids; one `sm::uint` thread-index parameter.
+* Rendering: triangle lists only — no depth buffer, index buffers, blending,
+  or multiple render targets yet; render targets are RGBA32Float.
+* No threadgroup memory, no `double` (Metal has none).
+* Textures are 2-D RGBA32Float only; a kernel may not sample and write the
+  same texture; ping-ponging one texture between CPU and GPU writers works
+  through the lazy sync but concurrent mixed writes are undefined.
+* Helper functions take value parameters only (no buffers/textures/references),
+  must live in the scanned file, and cannot recurse.
+* GPU-shared structs must be POD, defined in the same source file, uniquely
+  named, and use natural layout (no `#pragma pack` / `alignas`) — the
+  runtime's closure-size check catches most violations loudly.
+* Vector-to-vector casts are rejected (C++ says bitcast, MSL says convert);
+  construct components explicitly.
+* Init-captures (`[x = ...]`) and lambdas inside macros are unsupported.
+
+## Roadmap
+
+1. ~~**MVP**: compute, scalar+buffer captures, saxpy + control-flow kernel
+   running end-to-end, CPU/GPU cross-validation.~~ ✅ working
+2. ~~**Vocabulary**: `float2/3/4` and int/uint vectors via `ext_vector_type`,
+   swizzles, shared geometry library, user POD structs in captures and
+   buffers.~~ ✅ working (nested-struct layouts are where a libTooling
+   `getASTRecordLayout()` port becomes attractive)
+3. ~~**Functions & matrices**: same-file helper functions transpiled
+   transitively (no annotation needed); `float2x2/3x3/4x4`.~~ ✅ working
+4. ~~**Textures**: `texture2d`/`sampler` captures, usage-inferred access,
+   CPU-side sampling emulation and lazy CPU⇄GPU coherence to keep
+   `dispatch_cpu` honest.~~ ✅ working (more pixel formats + argument
+   buffers pending)
+5. ~~**Hot reload**: scanner manifest + runtime MSL compilation +
+   fingerprint-validated pipeline swapping via `dev.poll_reload()`.~~ ✅ working
+6. ~~**Rendering**: `dev.pipeline(vertexLambda, fragmentLambda)` with POD
+   varyings structs, offscreen `dev.draw()` into textures, `sm::window`
+   presentation with live-reloadable shaders.~~ ✅ working
+7. **QoL**: depth buffers and index buffers for real meshes, threadgroup
+   memory, more pixel formats, disk pipeline cache, richer diagnostics.

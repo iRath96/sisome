@@ -1,0 +1,20 @@
+# Build output
+build/
+cmake-build-*/
+
+# macOS
+.DS_Store
+.DS_Store?
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors / tooling
+.cache/
+.vscode/
+.idea/
+*.swp
+compile_commands.json

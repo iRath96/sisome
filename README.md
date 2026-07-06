@@ -1,0 +1,79 @@
+# SiSoMe — Single-Source Metal
+
+GPU compute in one C++ file. Kernels are lambdas; captured variables become
+GPU bindings automatically:
+
+```cpp
+sm::device dev;
+sm::buffer<float> a = dev.upload(xs);
+sm::buffer<float> b = dev.upload(ys);
+sm::buffer<float> out = dev.alloc<float>(N);
+float scale = 2.5f;
+
+auto saxpy = dev.kernel([=](sm::uint i) {
+    out[i] = scale * a[i] + b[i];
+});
+dev.dispatch(saxpy, N);        // on the GPU
+dev.dispatch_cpu(saxpy, N);    // the same closure, on the CPU — for debugging
+```
+
+Rendering works the same way — a pipeline is a vertex lambda + fragment
+lambda pair, and a window is three lines:
+
+```cpp
+auto pipe = dev.pipeline(
+    [=](sm::uint vid) -> Varyings { ... },
+    [=](Varyings in) -> sm::float4 { ... });
+
+sm::window win(800, 600, "sisome");
+while (win.frame()) {
+    dev.poll_reload();               // hot reload: edit lambdas while running
+    dev.draw(pipe, target, 3);
+    win.present(dev, target);
+}
+```
+
+A build-time scanner (clang AST → MSL) extracts the lambda bodies into a
+`.metallib` and records each closure's byte layout, so the runtime can bind
+captures without any reflection or string lookups. `dev.poll_reload()` re-runs
+the scanner when the source changes and swaps recompiled kernels into the
+running process — body edits reload live; capture changes are detected and
+ask for a rebuild. See [DESIGN.md](DESIGN.md) for how it all works.
+
+## Build & run
+
+Requires: macOS with Xcode command-line tools (clang + Metal toolchain),
+CMake ≥ 3.24, Python 3. `metal-cpp` is fetched automatically.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/examples/basic/basic
+```
+
+Expected output:
+
+```
+saxpy: ok (0 of 1048576 values wrong)
+blur:  ok (0 of 1048576 values differ between GPU and CPU)
+```
+
+## Using it in your own target
+
+```cmake
+sisome_add_executable(mytool main.cpp)
+```
+
+One source file per executable (it's the project name). Kernels may use
+scalars, `sm::float2/3/4` vectors (with swizzles — they're clang
+`ext_vector_type`s, the same machinery MSL vectors use), `sm::floatNxM`
+matrices, user POD structs, `sm::buffer<T>`, `sm::texture2d` + `sm::sampler`
+(with CPU-side bilinear emulation and lazy CPU⇄GPU coherence), arithmetic,
+`if`/`for`/`while`, `<cmath>`-style math, the
+`sm::dot/cross/length/normalize/...` geometry library, and plain helper
+functions defined in the same file (transpiled transitively, no annotations);
+the scanner rejects anything else with a pointed error message. See
+[examples/particles](examples/particles/main.cpp),
+[examples/render](examples/render/main.cpp) — a GPU raymarcher printed as
+ASCII art — and [examples/texture](examples/texture/main.cpp) for the
+vocabulary in action.
