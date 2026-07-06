@@ -23,6 +23,8 @@ target_link_libraries(sisome PUBLIC
 set(SISOME_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 include(cmake/sisome.cmake)
 
+enable_testing()
+
 add_subdirectory(examples/basic)
 add_subdirectory(examples/particles)
 add_subdirectory(examples/render)
@@ -30,3 +32,21 @@ add_subdirectory(examples/texture)
 add_subdirectory(examples/reload)
 add_subdirectory(examples/triangle)
 add_subdirectory(examples/window)
+
+# Every example is self-verifying (exit code). The window test renders real
+# frames to a real window for ~1 second; the reload test only checks that the
+# binary starts and dispatches (live-edit behavior is exercised manually).
+add_test(NAME basic COMMAND $<TARGET_FILE:basic>)
+add_test(NAME particles COMMAND $<TARGET_FILE:particles>)
+add_test(NAME render COMMAND $<TARGET_FILE:render>)
+add_test(NAME texture COMMAND $<TARGET_FILE:texture>)
+add_test(NAME triangle COMMAND $<TARGET_FILE:triangle>)
+add_test(NAME window COMMAND $<TARGET_FILE:window>)
+set_tests_properties(window PROPERTIES ENVIRONMENT "SISOME_FRAMES=60")
+add_test(NAME reload_starts COMMAND $<TARGET_FILE:reload> 3)
+set_tests_properties(reload_starts PROPERTIES
+    PASS_REGULAR_EXPRESSION "reload: out\\[1\\] = 1")
+add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/sisome_scan.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)

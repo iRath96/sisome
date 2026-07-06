@@ -777,15 +777,18 @@ class Transpiler:
         fn = find_first(kids[0], "DeclRefExpr")
         ref = fn.get("referencedDecl", {}) if fn else {}
         name = ref.get("name")
-        args = ", ".join(self.expr(a) for a in kids[1:])
+        # Resolve the callee before touching the arguments, so unsupported
+        # functions get the pointed message (not an error about their args).
         if name in MATH_FNS:
-            return f"metal::{MATH_FNS[name]}({args})"
-        emitted = transpile_function(ref.get("id"), n)
-        if emitted:
-            return f"{emitted}({args})"
-        raise ScanError(f"call to '{name}' is not supported in GPU kernels — "
-                        f"define it in this source file (value parameters only) "
-                        f"or use the built-in math functions", n)
+            target = f"metal::{MATH_FNS[name]}"
+        else:
+            target = transpile_function(ref.get("id"), n)
+            if not target:
+                raise ScanError(f"call to '{name}' is not supported in GPU kernels — "
+                                f"define it in this source file (value parameters "
+                                f"only) or use the built-in math functions", n)
+        args = ", ".join(self.expr(a) for a in kids[1:])
+        return f"{target}({args})"
 
     def cast(self, n):
         (operand,) = children(n)
