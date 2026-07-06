@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -179,6 +180,14 @@ struct TexRec {
 
 void tex_sync_from_gpu(TexRec* rec);  // waits for the GPU, pulls the texels
 
+// CPU emulation of threadgroup execution: one std::thread per lane, lanes
+// synchronized with a std::barrier, groups processed sequentially over a
+// shared 32KB arena (Metal's threadgroup memory budget).
+void* shared_alloc(std::size_t size, std::size_t align);
+void tg_barrier();
+void run_threadgroups(std::size_t threads, unsigned tg_size,
+                      const std::function<void(uint, uint, uint)>& lane);
+
 enum class CaptureKind : unsigned { Buffer = 0, Scalar = 1, Texture = 2, Sampler = 3 };
 
 // One captured variable: where it lives inside the closure object, and where
@@ -204,6 +213,7 @@ struct KernelDesc {
     unsigned const_slot;    // buffer slot of the constants blob
     const CaptureDesc* caps;
     unsigned ncaps;
+    unsigned tg_size;  // 0 = plain 1-D kernel; else fixed threadgroup size
 };
 
 // One render stage (vertex or fragment) of a dev.pipeline(...) call.
@@ -250,6 +260,29 @@ struct AutoRegister {
 };
 
 }  // namespace detail
+
+// Thread indices of a threadgroup kernel (dev.kernel_tg). On the GPU these
+// map onto the builtin position attributes; on the CPU they come from the
+// lane-thread emulation.
+struct tg {
+    uint gid;    // thread_position_in_grid
+    uint lid;    // thread_position_in_threadgroup
+    uint group;  // threadgroup_position_in_grid
+    void barrier() const { detail::tg_barrier(); }
+};
+
+// Threadgroup-shared array for kernel_tg bodies: sm::shared<float[256]> s;
+// Transpiles to a `threadgroup` array on the GPU; under dispatch_cpu all
+// lanes of a group resolve to the same arena storage (declare these
+// unconditionally so every lane allocates in the same order).
+template <class T>
+struct shared {
+    static_assert(std::is_array_v<T>, "declare as sm::shared<float[256]>");
+    using elem = std::remove_extent_t<T>;
+    T* p_;
+    shared() : p_(static_cast<T*>(detail::shared_alloc(sizeof(T), alignof(T)))) {}
+    elem& operator[](uint i) const { return (*p_)[i]; }
+};
 
 // GPU buffer handle. Capture it by value in a kernel lambda to bind it; on
 // the host it is directly readable/writable (unified memory), which is what
@@ -332,6 +365,12 @@ struct kernel_handle {
     const detail::KernelDesc* desc;
 };
 
+template <class F>
+struct tg_kernel_handle {
+    F fn;  // must stay the first member: dispatch reads the closure bytes at &fn
+    const detail::KernelDesc* desc;
+};
+
 // A vertex + fragment lambda pair. The lambdas stay host-callable — handy for
 // building CPU reference rasterizers out of the very same shading code.
 template <class VF, class FF>
@@ -394,6 +433,33 @@ public:
     template <class F>
     void dispatch(const kernel_handle<F>& k, std::size_t n) {
         dispatch_raw(k.desc, &k.fn, n);
+    }
+
+    // Threadgroup kernel: the lambda takes an sm::tg and may use sm::shared
+    // arrays and t.barrier(). tg_size must be the literal from the scanner's
+    // view of this call site.
+    template <class F>
+    tg_kernel_handle<F> kernel_tg(unsigned tg_size, F f,
+                                  std::source_location loc = std::source_location::current()) {
+        kernel_handle<F> k = kernel(static_cast<F&&>(f), loc);
+        if (k.desc->tg_size != tg_size)
+            throw std::runtime_error("sisome: threadgroup size mismatch for '" +
+                                     std::string(k.desc->entry) + "' — rebuild");
+        return tg_kernel_handle<F>{static_cast<F&&>(k.fn), k.desc};
+    }
+
+    // n = total threads; padded up to whole threadgroups (guard on t.gid).
+    template <class F>
+    void dispatch(const tg_kernel_handle<F>& k, std::size_t n) {
+        dispatch_raw(k.desc, &k.fn, n);
+    }
+
+    template <class F>
+    void dispatch_cpu(const tg_kernel_handle<F>& k, std::size_t n) {
+        wait();
+        detail::run_threadgroups(n, k.desc->tg_size, [&](uint gid, uint lid, uint group) {
+            k.fn(tg{gid, lid, group});
+        });
     }
 
     // Turns a vertex lambda + fragment lambda into a render pipeline. Same

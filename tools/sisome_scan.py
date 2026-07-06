@@ -488,6 +488,7 @@ def make_stage(lam, captures, params, body, stage, entry, source_base, call):
         "param_name": params[0].get("name", "i"),
         "param_id": params[0]["id"],
         "body": body,
+        "tg_size": 0,
     }
 
 
@@ -504,6 +505,29 @@ def analyze_kernel(call, source_base):
         raise ScanError("kernel lambda must return void", lam)
     entry = f"sm_k_{stem_of(source_base)}_{call['range']['begin']['line']}"
     return make_stage(lam, captures, params, body, "kernel", entry, source_base, call)
+
+
+def analyze_kernel_tg(call, source_base):
+    lams = find_lambda_args(call)
+    if len(lams) != 1:
+        raise ScanError("dev.kernel_tg(...) takes a threadgroup size and one lambda", call)
+    lit = find_first(call["inner"][1], "IntegerLiteral")
+    if lit is None:
+        raise ScanError("dev.kernel_tg(...): the threadgroup size must be an integer "
+                        "literal (the scanner bakes it into the MSL)", call)
+    tg_size = int(lit["value"])
+    if not 1 <= tg_size <= 1024:
+        raise ScanError(f"threadgroup size {tg_size} out of range (1..1024)", call)
+    lam = lams[0]
+    captures, params, body, method = analyze_closure(lam)
+    if len(params) != 1 or TS.canon(params[0]["type"]["qualType"]) != "tg":
+        raise ScanError("kernel_tg lambda must take exactly one sm::tg parameter", lam)
+    if return_type(method) != "void":
+        raise ScanError("kernel lambda must return void", lam)
+    entry = f"sm_k_{stem_of(source_base)}_{call['range']['begin']['line']}"
+    stage = make_stage(lam, captures, params, body, "kernel", entry, source_base, call)
+    stage["tg_size"] = tg_size
+    return stage
 
 
 def analyze_pipeline(call, source_base):
@@ -676,7 +700,8 @@ class Transpiler:
         name = fn.get("referencedDecl", {}).get("name") if fn else None
         if name == "operator[]" and len(kids) == 3:
             base_type = kids[1].get("type", {}).get("qualType", "")
-            if "buffer<" in base_type or TS.canon(base_type) in MATRIX_TYPES:
+            if "buffer<" in base_type or "shared<" in base_type \
+                    or TS.canon(base_type) in MATRIX_TYPES:
                 return f"{self.expr(kids[1])}[{self.expr(kids[2])}]"
         if name == "operator=" and len(kids) == 3:  # POD copy-assignment
             return f"({self.expr(kids[1])} = {self.expr(kids[2])})"
@@ -694,6 +719,10 @@ class Transpiler:
         callee = kids[0]
         method = callee.get("name") if callee.get("kind") == "MemberExpr" else None
         obj = children(callee)[0] if callee.get("kind") == "MemberExpr" else None
+        if obj is not None and TS.canon(obj.get("type", {}).get("qualType", "")) == "tg":
+            if method == "barrier":
+                return "threadgroup_barrier(mem_flags::mem_threadgroup)"
+            raise ScanError(f"sm::tg has no GPU method '{method}'", n)
         if obj is not None and TS.canon(obj.get("type", {}).get("qualType", "")) == "texture2d":
             ref = find_first(obj, "DeclRefExpr")
             cap = self.tex_caps.get(ref["referencedDecl"]["id"]) if ref else None
@@ -720,6 +749,12 @@ class Transpiler:
         if n.get("isArrow"):
             raise ScanError("'->' member access is not supported in GPU kernels", n)
         (base,) = children(n)
+        if TS.canon(base.get("type", {}).get("qualType", "")) == "tg":
+            # the sm::tg parameter dissolves into the builtin thread indices
+            mapping = {"gid": "sm_gid", "lid": "sm_lid", "group": "sm_grp"}
+            if n.get("name") in mapping:
+                return mapping[n["name"]]
+            raise ScanError(f"sm::tg has no member '{n.get('name')}'", n)
         if n.get("name") == "cols" \
                 and TS.canon(base.get("type", {}).get("qualType", "")) in MATRIX_TYPES:
             raise ScanError("use m[i] instead of m.cols[i] inside GPU code "
@@ -805,6 +840,20 @@ class Transpiler:
     e_CStyleCastExpr = cast
     e_CXXStaticCastExpr = cast
 
+    def cond(self, n):
+        """Expression in a condition slot — drop the emitter's outermost
+        parentheses (if/while add their own) to avoid ((a == b)) warnings."""
+        s = self.expr(n)
+        if s.startswith("(") and s.endswith(")"):
+            depth = 0
+            for i, ch in enumerate(s):
+                depth += ch == "("
+                depth -= ch == ")"
+                if depth == 0 and i != len(s) - 1:
+                    return s  # outer parens don't span the whole expression
+            return s[1:-1]
+        return s
+
     # -- statements ---------------------------------------------------------
 
     def stmt(self, n, indent):
@@ -821,6 +870,16 @@ class Transpiler:
             for var in children(n):
                 if var["kind"] != "VarDecl":
                     raise ScanError(f"unsupported declaration '{var['kind']}' in kernel", var)
+                sh = re.match(r"shared<(.+?)\s*\[(\d+)\]\s*>$",
+                              TS.canon(var["type"]["qualType"]))
+                if sh:  # sm::shared<float[256]> s; -> threadgroup float s[256];
+                    if not (self.k and self.k.get("tg_size")):
+                        raise ScanError("sm::shared requires a threadgroup kernel "
+                                        "(dev.kernel_tg)", var)
+                    elem = TS.info(sh.group(1), var)[0]
+                    self.known.add(var["id"])
+                    lines.append(f"{pad}threadgroup {elem} {var['name']}[{sh.group(2)}];")
+                    continue
                 ty = TS.info(var["type"]["qualType"], var)[0]
                 init = children(var)
                 text = f"{pad}{ty} {var['name']}"
@@ -834,7 +893,7 @@ class Transpiler:
                 raise ScanError("if-statements with initializers are not supported yet", n)
             kids = children(n)
             cond, then = kids[0], kids[1]
-            lines = [f"{pad}if ({self.expr(cond)})"]
+            lines = [f"{pad}if ({self.cond(cond)})"]
             lines.extend(self.block(then, indent))
             if n.get("hasElse"):
                 lines.append(f"{pad}else")
@@ -847,21 +906,21 @@ class Transpiler:
                 raise ScanError("unsupported for-statement shape", n)
             init, _cond_var, cond, inc, body = slots
             init_s = "; ".join(l.strip().rstrip(";") for l in self.stmt(init, 0)) if init else ""
-            cond_s = self.expr(cond) if cond else ""
+            cond_s = self.cond(cond) if cond else ""
             inc_s = self.expr(inc) if inc else ""
             lines = [f"{pad}for ({init_s}; {cond_s}; {inc_s})"]
             lines.extend(self.block(body, indent))
             return lines
         if kind == "WhileStmt":
             cond, body = children(n)
-            lines = [f"{pad}while ({self.expr(cond)})"]
+            lines = [f"{pad}while ({self.cond(cond)})"]
             lines.extend(self.block(body, indent))
             return lines
         if kind == "DoStmt":
             body, cond = children(n)
             lines = [f"{pad}do"]
             lines.extend(self.block(body, indent))
-            lines.append(f"{pad}while ({self.expr(cond)});")
+            lines.append(f"{pad}while ({self.cond(cond)});")
             return lines
         if kind == "ReturnStmt":
             kids = children(n)
@@ -926,7 +985,12 @@ class Transpiler:
         if scalars:
             params.append(f"constant {consts_ty}& {CONSTS_VAR} [[buffer({k['const_slot']})]]")
 
-        if stage == "kernel":
+        if stage == "kernel" and k.get("tg_size"):
+            params.append("uint sm_gid [[thread_position_in_grid]]")
+            params.append("uint sm_lid [[thread_position_in_threadgroup]]")
+            params.append("uint sm_grp [[threadgroup_position_in_grid]]")
+            sig = f"kernel void {k['entry']}("
+        elif stage == "kernel":
             params.append(f"uint {k['param_name']} [[thread_position_in_grid]]")
             sig = f"kernel void {k['entry']}("
         elif stage == "vertex":
@@ -1009,8 +1073,9 @@ CAP_KIND_IDS = {"buffer": 0, "scalar": 1, "texture": 2, "sampler": 3}
 
 
 def manifest_stage_lines(tag, k):
+    tg = f" {k['tg_size']}" if tag == "kernel" else ""
     lines = [f"{tag} {k['entry']} {k['closure_size']} {k['const_size']} "
-             f"{k['const_slot']} {len(k['captures'])}"]
+             f"{k['const_slot']} {len(k['captures'])}{tg}"]
     for c in k["captures"]:
         lines.append(f"cap {CAP_KIND_IDS[c['kind']]} {c['closure_off']} "
                      f"{c.get('slot', 0)} {c.get('const_off', 0)} "
@@ -1070,7 +1135,7 @@ def emit_header(kernels, pipelines, path, reload_paths):
             lines.append(f"    {{ \"{k['entry']}\", \"{k['file']}\", "
                          f"{k['line_begin']}u, {k['line_end']}u, {k['closure_size']}u, "
                          f"{k['const_size']}u, {k['const_slot']}u, {caps}, "
-                         f"{len(k['captures'])}u }},")
+                         f"{len(k['captures'])}u, {k['tg_size']}u }},")
         lines.append("};")
     if pipelines:
         pipes_ref = "sm_pipelines"
@@ -1130,6 +1195,9 @@ def main():
         FUNCS = FunctionRegistry(collect_functions(ast, source_base))
         kernels = [analyze_kernel(c, source_base)
                    for c in find_calls(ast, source_base, "kernel")]
+        kernels += [analyze_kernel_tg(c, source_base)
+                    for c in find_calls(ast, source_base, "kernel_tg")]
+        kernels.sort(key=lambda k: k["line_begin"])  # registration order = file order
         pipelines = [analyze_pipeline(c, source_base)
                      for c in find_calls(ast, source_base, "pipeline")]
 

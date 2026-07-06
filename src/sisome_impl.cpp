@@ -9,13 +9,16 @@
 #include <mach-o/dyld.h>
 
 #include <algorithm>
+#include <barrier>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -87,6 +90,71 @@ const PipelineDesc* find_pipeline(const char* path, unsigned line) {
     return nullptr;
 }
 
+namespace {
+constexpr std::size_t kTgArenaSize = 32 * 1024;  // Metal's threadgroup budget
+
+thread_local struct LaneState {
+    std::barrier<>* bar = nullptr;
+    unsigned char* arena = nullptr;
+    std::size_t offset = 0;  // bump counter — identical across lanes because
+                             // every lane runs the same sm::shared decls in order
+} g_lane;
+}  // namespace
+
+void* shared_alloc(std::size_t size, std::size_t align) {
+    if (!g_lane.arena)
+        throw std::runtime_error("sisome: sm::shared is only usable inside a threadgroup "
+                                 "kernel (GPU dispatch or dispatch_cpu)");
+    g_lane.offset = (g_lane.offset + align - 1) / align * align;
+    if (g_lane.offset + size > kTgArenaSize)
+        throw std::runtime_error("sisome: sm::shared allocations exceed the 32KB "
+                                 "threadgroup memory budget");
+    void* p = g_lane.arena + g_lane.offset;
+    g_lane.offset += size;
+    return p;
+}
+
+void tg_barrier() {
+    if (!g_lane.bar)
+        throw std::runtime_error("sisome: tg::barrier() outside threadgroup execution");
+    g_lane.bar->arrive_and_wait();
+}
+
+void run_threadgroups(std::size_t threads, unsigned tg_size,
+                      const std::function<void(uint, uint, uint)>& lane) {
+    if (tg_size == 0)
+        throw std::runtime_error("sisome: dispatch_cpu on a non-threadgroup kernel handle");
+    std::size_t ngroups = (threads + tg_size - 1) / tg_size;
+    std::vector<unsigned char> arena(kTgArenaSize);
+    std::barrier<> bar{std::ptrdiff_t(tg_size)};
+    std::mutex err_mtx;
+    std::string err;
+
+    std::vector<std::thread> lanes;
+    lanes.reserve(tg_size);
+    for (unsigned lid = 0; lid < tg_size; ++lid) {
+        lanes.emplace_back([&, lid] {
+            g_lane.bar = &bar;
+            g_lane.arena = arena.data();
+            try {
+                for (std::size_t grp = 0; grp < ngroups; ++grp) {
+                    g_lane.offset = 0;
+                    lane(uint(grp * tg_size + lid), lid, uint(grp));
+                    bar.arrive_and_wait();  // group boundary: arena reuse is safe
+                }
+            } catch (const std::exception& e) {
+                // Kernel-rule violations (e.g. conditional sm::shared decls)
+                // throw on every lane symmetrically, so no one is left waiting.
+                std::lock_guard lock(err_mtx);
+                if (err.empty()) err = e.what();
+            }
+            g_lane = {};
+        });
+    }
+    for (auto& t : lanes) t.join();
+    if (!err.empty()) throw std::runtime_error(err);
+}
+
 void tex_sync_from_gpu(TexRec* rec) {
     static_cast<sm::device*>(rec->owner)->wait();
     auto* t = static_cast<MTL::Texture*>(rec->mtl);
@@ -104,7 +172,7 @@ namespace sm {
 struct ShadowKernel {
     std::string entry;
     std::vector<detail::CaptureDesc> caps;
-    unsigned const_size = 0, const_slot = 0;
+    unsigned const_size = 0, const_slot = 0, tg_size = 0;
     MTL::Library* lib = nullptr;  // retained per entry
 };
 
@@ -306,7 +374,7 @@ bool device::apply_reload(const detail::ReloadInfo* ri) {
     struct MCap { unsigned kind, closure_off, slot, const_off, size, access; };
     struct MKernel {
         std::string entry;
-        unsigned closure_size, const_size, const_slot;
+        unsigned closure_size = 0, const_size = 0, const_slot = 0, tg_size = 0;
         std::vector<MCap> caps;
     };
     std::ifstream mf(ri->manifest);
@@ -330,7 +398,8 @@ bool device::apply_reload(const detail::ReloadInfo* ri) {
             fresh.emplace_back();
             cur = &fresh.back();
             unsigned ncaps;
-            ls >> cur->entry >> cur->closure_size >> cur->const_size >> cur->const_slot >> ncaps;
+            ls >> cur->entry >> cur->closure_size >> cur->const_size >> cur->const_slot >>
+                ncaps >> cur->tg_size;
         } else if (tag == "pipeline") {
             fresh_pipes.emplace_back();
             cur = nullptr;
@@ -393,6 +462,7 @@ bool device::apply_reload(const detail::ReloadInfo* ri) {
         sk.entry = m.entry;
         sk.const_size = m.const_size;
         sk.const_slot = m.const_slot;
+        sk.tg_size = m.tg_size;
         for (std::size_t c = 0; c < m.caps.size(); ++c)
             sk.caps.push_back({detail::CaptureKind(m.caps[c].kind), m.caps[c].closure_off,
                                m.caps[c].slot, m.caps[c].const_off, m.caps[c].size,
@@ -484,6 +554,7 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
     const char* entry = d->entry;
     const detail::CaptureDesc* caps = d->caps;
     unsigned ncaps = d->ncaps, const_size = d->const_size, const_slot = d->const_slot;
+    unsigned tg_size = d->tg_size;
     MTL::Library* lib = impl_->lib;
     if (auto sh = impl_->shadow.find(d); sh != impl_->shadow.end()) {
         entry = sh->second.entry.c_str();
@@ -491,6 +562,7 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
         ncaps = unsigned(sh->second.caps.size());
         const_size = sh->second.const_size;
         const_slot = sh->second.const_slot;
+        tg_size = sh->second.tg_size;
         lib = sh->second.lib;
     }
 
@@ -549,8 +621,18 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
     }
     if (const_size) enc->setBytes(consts.data(), const_size, const_slot);
 
-    NS::UInteger tg = std::min<NS::UInteger>(pso->maxTotalThreadsPerThreadgroup(), 256);
-    enc->dispatchThreads(MTL::Size::Make(n, 1, 1), MTL::Size::Make(tg, 1, 1));
+    if (tg_size) {
+        if (tg_size > pso->maxTotalThreadsPerThreadgroup())
+            throw std::runtime_error(std::string("sisome: threadgroup size of '") + entry +
+                                     "' exceeds the device limit of " +
+                                     std::to_string(pso->maxTotalThreadsPerThreadgroup()));
+        NS::UInteger groups = (n + tg_size - 1) / tg_size;
+        enc->dispatchThreadgroups(MTL::Size::Make(groups, 1, 1),
+                                  MTL::Size::Make(tg_size, 1, 1));
+    } else {
+        NS::UInteger tg = std::min<NS::UInteger>(pso->maxTotalThreadsPerThreadgroup(), 256);
+        enc->dispatchThreads(MTL::Size::Make(n, 1, 1), MTL::Size::Make(tg, 1, 1));
+    }
     enc->endEncoding();
 
     if (impl_->last) impl_->last->release();

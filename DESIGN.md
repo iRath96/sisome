@@ -258,7 +258,11 @@ output of the same closure.
 
 ## Current limitations (deliberate MVP cuts)
 
-* Compute kernels: 1-D grids; one `sm::uint` thread-index parameter.
+* Compute kernels: 1-D grids; `dev.kernel` takes an `sm::uint` thread index,
+  `dev.kernel_tg(size, ...)` an `sm::tg` with `gid`/`lid`/`group`, `barrier()`,
+  and `sm::shared<T[N]>` threadgroup arrays (declare them unconditionally).
+  `dispatch_cpu` emulates threadgroups with lane threads + `std::barrier`, so
+  reductions produce bit-identical trees on both processors.
 * Rendering: triangle lists (plain or uint-indexed) with always-on less-equal
   depth testing; no blending or multiple render targets yet; render targets
   are RGBA32Float.
@@ -297,5 +301,7 @@ output of the same closure.
 7. ~~**Real 3D**: always-on depth testing, `draw_indexed()`, host-side
    `perspective`/`look_at` helpers, compute-animated indexed mesh demo.~~
    ✅ working
-8. **QoL**: threadgroup memory, blending/MRT, more pixel formats, disk
-   pipeline cache, richer diagnostics, libTooling port.
+8. ~~**Threadgroup compute**: `kernel_tg`, `sm::shared` arrays, barriers,
+   exact CPU emulation via lane threads.~~ ✅ working
+9. **QoL**: blending/MRT, more pixel formats, window input, disk pipeline
+   cache, richer diagnostics, libTooling port, multi-TU.

@@ -33,6 +33,7 @@ add_subdirectory(examples/reload)
 add_subdirectory(examples/triangle)
 add_subdirectory(examples/window)
 add_subdirectory(examples/waves)
+add_subdirectory(examples/reduce)
 
 # Every example is self-verifying (exit code). The window test renders real
 # frames to a real window for ~1 second; the reload test only checks that the
@@ -42,6 +43,7 @@ add_test(NAME particles COMMAND $<TARGET_FILE:particles>)
 add_test(NAME render COMMAND $<TARGET_FILE:render>)
 add_test(NAME texture COMMAND $<TARGET_FILE:texture>)
 add_test(NAME triangle COMMAND $<TARGET_FILE:triangle>)
+add_test(NAME reduce COMMAND $<TARGET_FILE:reduce>)
 add_test(NAME window COMMAND $<TARGET_FILE:window>)
 add_test(NAME waves COMMAND $<TARGET_FILE:waves>)
 set_tests_properties(window waves PROPERTIES ENVIRONMENT "SISOME_FRAMES=60")
