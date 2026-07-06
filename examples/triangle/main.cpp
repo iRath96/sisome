@@ -83,6 +83,38 @@ int main() {
     }
     std::printf("triangle: %zu of %zu pixels diverge from the CPU reference "
                 "(max err %.2e)\n", bad, checked, double(max_err));
-    std::printf("triangle: %s\n", bad == 0 ? "ok" : "FAIL");
-    return bad == 0 ? 0 : 1;
+
+    // --- depth test --------------------------------------------------------
+    // A near (red, z=0.2) triangle drawn FIRST, a far (blue, z=0.8) one drawn
+    // second. Painter's order would show blue at the center; the depth test
+    // must keep red.
+    std::vector<sm::float3> pos2(6);
+    pos2[0] = sm::float3{-0.5f, -0.5f, 0.2f};
+    pos2[1] = sm::float3{0.5f, -0.5f, 0.2f};
+    pos2[2] = sm::float3{0.0f, 0.5f, 0.2f};
+    pos2[3] = sm::float3{-0.6f, -0.4f, 0.8f};
+    pos2[4] = sm::float3{0.6f, -0.4f, 0.8f};
+    pos2[5] = sm::float3{0.0f, 0.7f, 0.8f};
+    sm::buffer<sm::float3> verts2 = dev.upload(pos2);
+
+    auto pipe2 = dev.pipeline(
+        [=](sm::uint vid) -> Varyings {
+            Varyings v;
+            v.position = sm::float4{verts2[vid].x, verts2[vid].y, verts2[vid].z, 1.0f};
+            v.color = vid < 3u ? sm::float3{1.0f, 0.0f, 0.0f} : sm::float3{0.0f, 0.0f, 1.0f};
+            return v;
+        },
+        [=](Varyings in) -> sm::float4 {
+            return sm::float4{in.color.x, in.color.y, in.color.z, 1.0f};
+        });
+    dev.draw(pipe2, target, 6, clear);
+    sm::float4 center = dev.read_texture(target)[std::size_t(H / 2) * W + W / 2];
+    bool depth_ok = center.x > 0.9f && center.z < 0.1f;
+    std::printf("triangle: depth test %s (center = %.2f %.2f %.2f)\n",
+                depth_ok ? "ok" : "FAIL", double(center.x), double(center.y),
+                double(center.z));
+
+    bool ok = bad == 0 && depth_ok;
+    std::printf("triangle: %s\n", ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
 }

@@ -116,11 +116,34 @@ inline float distance(float2 a, float2 b) { return length(a - b); }
 inline float distance(float3 a, float3 b) { return length(a - b); }
 inline float distance(float4 a, float4 b) { return length(a - b); }
 
+// Host-side camera helpers (Metal conventions: right-handed view looking down
+// -z, NDC depth in [0, 1]). Build these on the CPU and capture the result.
+inline float4x4 perspective(float fovy, float aspect, float znear, float zfar) {
+    float y = 1.0f / __builtin_tanf(fovy * 0.5f);
+    float zs = zfar / (znear - zfar);
+    return {float4{y / aspect, 0.0f, 0.0f, 0.0f},
+            float4{0.0f, y, 0.0f, 0.0f},
+            float4{0.0f, 0.0f, zs, -1.0f},
+            float4{0.0f, 0.0f, zs * znear, 0.0f}};
+}
+
+inline float4x4 look_at(float3 eye, float3 center, float3 up);  // defined after cross/dot
+
 template <class T> T min(T a, T b) { return __builtin_elementwise_min(a, b); }
 template <class T> T max(T a, T b) { return __builtin_elementwise_max(a, b); }
 template <class T> T clamp(T x, float lo, float hi) { return min(max(x, T(lo)), T(hi)); }
 template <class T> T saturate(T x) { return clamp(x, 0.0f, 1.0f); }
 template <class T> T mix(T a, T b, float t) { return a + (b - a) * t; }
+
+inline float4x4 look_at(float3 eye, float3 center, float3 up) {
+    float3 f = normalize(center - eye);
+    float3 s = normalize(cross(f, up));
+    float3 u = cross(s, f);
+    return {float4{s.x, u.x, -f.x, 0.0f},
+            float4{s.y, u.y, -f.y, 0.0f},
+            float4{s.z, u.z, -f.z, 0.0f},
+            float4{-dot(s, eye), -dot(u, eye), dot(f, eye), 1.0f}};
+}
 
 // --- samplers ---------------------------------------------------------------
 // A POD description; capturing one binds a cached MTLSamplerState at dispatch.
@@ -389,12 +412,20 @@ public:
         return pipeline_handle<VF, FF>{static_cast<VF&&>(vf), static_cast<FF&&>(ff), d};
     }
 
-    // Rasterizes `vertex_count` vertices (triangle list) into `target`,
-    // clearing it first.
+    // Rasterizes a triangle list into `target`, clearing color and depth
+    // first. Depth testing (less-equal) is always on; a Depth32Float buffer
+    // matching the target's size is managed internally.
     template <class VF, class FF>
     void draw(const pipeline_handle<VF, FF>& p, texture2d target, std::size_t vertex_count,
               float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}) {
-        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear);
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear, nullptr);
+    }
+
+    // Indexed variant: the vertex lambda's parameter is the fetched index.
+    template <class VF, class FF>
+    void draw_indexed(const pipeline_handle<VF, FF>& p, texture2d target, buffer<uint> indices,
+                      std::size_t index_count, float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}) {
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, index_count, clear, indices.rec_);
     }
 
     // Runs the identical closure on the CPU — single-source debugging.
@@ -421,7 +452,8 @@ private:
     detail::BufRec* alloc_bytes(std::size_t count, std::size_t elem_size);
     void dispatch_raw(const detail::KernelDesc* d, const void* closure, std::size_t n);
     void draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
-                  detail::TexRec* target, std::size_t vertex_count, float4 clear);
+                  detail::TexRec* target, std::size_t count, float4 clear,
+                  detail::BufRec* indices);
     // Scale-blits a texture onto a CAMetalDrawable via an internal compute
     // kernel (compiled from source at first use) and presents it.
     void present_raw(detail::TexRec* src, void* drawable_texture, void* drawable);

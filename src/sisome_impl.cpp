@@ -143,6 +143,9 @@ struct device::Impl {
 
     std::unordered_map<const detail::PipelineDesc*, MTL::RenderPipelineState*> rpsos;
     MTL::ComputePipelineState* present_pso = nullptr;
+    std::unordered_map<std::uint64_t, MTL::Texture*> depth_texs;  // key: w<<32|h
+    MTL::DepthStencilState* depth_state = nullptr;
+    MTL::Texture* depth_for(uint w, uint h);
 
     std::unordered_map<const detail::KernelDesc*, ShadowKernel> shadow;
     std::unordered_map<const detail::PipelineDesc*, ShadowPipeline> shadow_pipes;
@@ -186,6 +189,8 @@ device::~device() {
     for (auto& [_, pso] : impl_->psos) pso->release();
     for (auto& [_, pso] : impl_->rpsos) pso->release();
     if (impl_->present_pso) impl_->present_pso->release();
+    for (auto& [_, t] : impl_->depth_texs) t->release();
+    if (impl_->depth_state) impl_->depth_state->release();
     for (auto& [_, s] : impl_->samplers) s->release();
     for (auto& [_, sk] : impl_->shadow) sk.lib->release();
     for (auto& [_, sp] : impl_->shadow_pipes) sp.lib->release();
@@ -554,8 +559,22 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
     cb->commit();
 }
 
+MTL::Texture* device::Impl::depth_for(uint w, uint h) {
+    std::uint64_t key = (std::uint64_t(w) << 32) | h;
+    if (auto it = depth_texs.find(key); it != depth_texs.end()) return it->second;
+    MTL::TextureDescriptor* td =
+        MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatDepth32Float, w, h, false);
+    td->setUsage(MTL::TextureUsageRenderTarget);
+    td->setStorageMode(MTL::StorageModePrivate);
+    MTL::Texture* t = dev->newTexture(td);
+    if (!t) throw std::runtime_error("sisome: depth buffer allocation failed");
+    depth_texs.emplace(key, t);
+    return t;
+}
+
 void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
-                      detail::TexRec* target, std::size_t n, float4 clear) {
+                      detail::TexRec* target, std::size_t n, float4 clear,
+                      detail::BufRec* indices) {
     if (n == 0) return;
     Pool pool;
 
@@ -580,6 +599,7 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
         rd->setVertexFunction(vf);
         rd->setFragmentFunction(ff);
         rd->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA32Float);
+        rd->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
         NS::Error* err = nullptr;
         pso = impl_->dev->newRenderPipelineState(rd, &err);
         rd->release();
@@ -597,10 +617,24 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
     att->setLoadAction(MTL::LoadActionClear);
     att->setClearColor(MTL::ClearColor::Make(clear.x, clear.y, clear.z, clear.w));
     att->setStoreAction(MTL::StoreActionStore);
+    MTL::RenderPassDepthAttachmentDescriptor* datt = rp->depthAttachment();
+    datt->setTexture(impl_->depth_for(target->width, target->height));
+    datt->setLoadAction(MTL::LoadActionClear);
+    datt->setClearDepth(1.0);
+    datt->setStoreAction(MTL::StoreActionDontCare);
+
+    if (!impl_->depth_state) {
+        MTL::DepthStencilDescriptor* dd = MTL::DepthStencilDescriptor::alloc()->init();
+        dd->setDepthCompareFunction(MTL::CompareFunctionLessEqual);
+        dd->setDepthWriteEnabled(true);
+        impl_->depth_state = impl_->dev->newDepthStencilState(dd);
+        dd->release();
+    }
 
     MTL::CommandBuffer* cb = impl_->queue->commandBuffer();
     MTL::RenderCommandEncoder* enc = cb->renderCommandEncoder(rp);
     enc->setRenderPipelineState(pso);
+    enc->setDepthStencilState(impl_->depth_state);
 
     auto bind = [&](const StageView& s, const void* closure, bool vstage) {
         const auto* base = static_cast<const unsigned char*>(closure);
@@ -645,7 +679,13 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
     bind(vs, vclosure, true);
     bind(fs, fclosure, false);
 
-    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(n));
+    if (indices) {
+        enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(n),
+                                   MTL::IndexTypeUInt32,
+                                   static_cast<MTL::Buffer*>(indices->mtl), 0);
+    } else {
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(n));
+    }
     enc->endEncoding();
 
     target->gpu_dirty = true;

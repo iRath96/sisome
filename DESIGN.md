@@ -259,8 +259,9 @@ output of the same closure.
 ## Current limitations (deliberate MVP cuts)
 
 * Compute kernels: 1-D grids; one `sm::uint` thread-index parameter.
-* Rendering: triangle lists only — no depth buffer, index buffers, blending,
-  or multiple render targets yet; render targets are RGBA32Float.
+* Rendering: triangle lists (plain or uint-indexed) with always-on less-equal
+  depth testing; no blending or multiple render targets yet; render targets
+  are RGBA32Float.
 * No threadgroup memory, no `double` (Metal has none).
 * Textures are 2-D RGBA32Float only; a kernel may not sample and write the
   same texture; ping-ponging one texture between CPU and GPU writers works
@@ -293,5 +294,8 @@ output of the same closure.
 6. ~~**Rendering**: `dev.pipeline(vertexLambda, fragmentLambda)` with POD
    varyings structs, offscreen `dev.draw()` into textures, `sm::window`
    presentation with live-reloadable shaders.~~ ✅ working
-7. **QoL**: depth buffers and index buffers for real meshes, threadgroup
-   memory, more pixel formats, disk pipeline cache, richer diagnostics.
+7. ~~**Real 3D**: always-on depth testing, `draw_indexed()`, host-side
+   `perspective`/`look_at` helpers, compute-animated indexed mesh demo.~~
+   ✅ working
+8. **QoL**: threadgroup memory, blending/MRT, more pixel formats, disk
+   pipeline cache, richer diagnostics, libTooling port.
