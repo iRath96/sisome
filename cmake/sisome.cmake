@@ -14,19 +14,33 @@ function(sisome_add_executable TARGET SRC)
     set(AIR ${GEN_DIR}/shaders.air)
     set(METALLIB ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}.metallib)
 
-    add_custom_command(
-        OUTPUT ${GEN_H} ${GEN_METAL} ${GEN_RELOAD}
-        COMMAND ${Python3_EXECUTABLE} ${SISOME_ROOT}/tools/sisome_scan.py
-                --source ${SRC_ABS}
-                --out-header ${GEN_H}
-                --out-metal ${GEN_METAL}
-                --out-reload ${GEN_RELOAD}
-                -- -std=c++20 -I${SISOME_ROOT}/include
-        DEPENDS ${SRC_ABS}
-                ${SISOME_ROOT}/tools/sisome_scan.py
-                ${SISOME_ROOT}/include/sisome.hpp
-        COMMENT "sisome-scan: extracting GPU kernels from ${SRC}"
-        VERBATIM)
+    if (TARGET sisome-scan)
+        add_custom_command(
+            OUTPUT ${GEN_H} ${GEN_METAL} ${GEN_RELOAD}
+            COMMAND $<TARGET_FILE:sisome-scan>
+                    --source ${SRC_ABS}
+                    --out-header ${GEN_H}
+                    --out-metal ${GEN_METAL}
+                    --out-reload ${GEN_RELOAD}
+                    -- -std=c++20 -I${SISOME_ROOT}/include ${SISOME_SCAN_EXTRA_FLAGS}
+            DEPENDS ${SRC_ABS} sisome-scan ${SISOME_ROOT}/include/sisome.hpp
+            COMMENT "sisome-scan: extracting GPU kernels from ${SRC}"
+            VERBATIM)
+    else()
+        add_custom_command(
+            OUTPUT ${GEN_H} ${GEN_METAL} ${GEN_RELOAD}
+            COMMAND ${Python3_EXECUTABLE} ${SISOME_ROOT}/tools/sisome_scan.py
+                    --source ${SRC_ABS}
+                    --out-header ${GEN_H}
+                    --out-metal ${GEN_METAL}
+                    --out-reload ${GEN_RELOAD}
+                    -- -std=c++20 -I${SISOME_ROOT}/include
+            DEPENDS ${SRC_ABS}
+                    ${SISOME_ROOT}/tools/sisome_scan.py
+                    ${SISOME_ROOT}/include/sisome.hpp
+            COMMENT "sisome-scan: extracting GPU kernels from ${SRC}"
+            VERBATIM)
+    endif()
 
     add_custom_command(
         OUTPUT ${AIR}

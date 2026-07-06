@@ -43,7 +43,9 @@ ask for a rebuild. See [DESIGN.md](DESIGN.md) for how it all works.
 ## Build & run
 
 Requires: macOS with Xcode command-line tools (clang + Metal toolchain),
-CMake ≥ 3.24, Python 3. `metal-cpp` is fetched automatically.
+CMake ≥ 3.24, Python 3. `metal-cpp` is fetched automatically. With Homebrew
+LLVM installed (`brew install llvm`) the build uses the fast libTooling
+scanner; otherwise it falls back to the Python reference scanner.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

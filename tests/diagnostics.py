@@ -4,7 +4,8 @@ with a message containing the expected substring. A scanner that silently
 accepts unsupported constructs would produce garbage bindings — these tests
 pin the guardrails.
 
-Usage: diagnostics.py <path/to/sisome_scan.py> <include-dir>
+Usage: diagnostics.py <scanner> <include-dir> [extra clang args...]
+(<scanner> may be the sisome-scan binary or the Python reference script)
 """
 
 import concurrent.futures
@@ -122,15 +123,16 @@ int main() {
 }
 
 
-def run_case(scanner, include_dir, tmp, name, source, expect):
+def run_case(scanner, include_dir, extra, tmp, name, source, expect):
     src = os.path.join(tmp, f"{name}.cpp")
     with open(src, "w") as f:
         f.write(PRELUDE + source + "\n")
+    launcher = [sys.executable, scanner] if scanner.endswith(".py") else [scanner]
     proc = subprocess.run(
-        [sys.executable, scanner, "--source", src,
+        [*launcher, "--source", src,
          "--out-header", os.path.join(tmp, f"{name}.h"),
          "--out-metal", os.path.join(tmp, f"{name}.metal"),
-         "--", "-std=c++20", f"-I{include_dir}"],
+         "--", "-std=c++20", f"-I{include_dir}", *extra],
         capture_output=True, text=True)
     if proc.returncode == 0:
         return f"{name}: accepted (expected rejection: {expect!r})"
@@ -141,10 +143,11 @@ def run_case(scanner, include_dir, tmp, name, source, expect):
 
 
 def main():
-    scanner, include_dir = sys.argv[1], sys.argv[2]
+    scanner, include_dir, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
     with tempfile.TemporaryDirectory() as tmp:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            results = [pool.submit(run_case, scanner, include_dir, tmp, name, src, expect)
+            results = [pool.submit(run_case, scanner, include_dir, extra, tmp,
+                                   name, src, expect)
                        for name, (src, expect) in CASES.items()]
             failures = [r.result() for r in results if r.result()]
     for f in failures:

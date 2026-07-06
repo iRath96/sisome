@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(sisome LANGUAGES CXX OBJCXX)
+project(sisome LANGUAGES C CXX OBJCXX)  # C: LLVM's CMake config probes with it
 
 include(FetchContent)
 FetchContent_Declare(metal_cpp
@@ -9,6 +9,34 @@ FetchContent_Declare(metal_cpp
 FetchContent_MakeAvailable(metal_cpp)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# The libTooling scanner (exact record layouts, fast rescans). Falls back to
+# the Python reference implementation when LLVM/Clang dev libs are absent.
+option(SISOME_LIBTOOLING "Build the libTooling scanner if Clang libs are found" ON)
+if (SISOME_LIBTOOLING)
+    find_package(Clang CONFIG QUIET HINTS
+        /opt/homebrew/opt/llvm/lib/cmake/clang
+        /usr/local/opt/llvm/lib/cmake/clang)
+endif()
+if (SISOME_LIBTOOLING AND Clang_FOUND)
+    add_executable(sisome-scan tools/sisome-scan.cpp)
+    target_compile_features(sisome-scan PRIVATE cxx_std_20)
+    target_compile_options(sisome-scan PRIVATE -fno-rtti)
+    target_include_directories(sisome-scan PRIVATE
+        ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+    target_link_directories(sisome-scan PRIVATE ${LLVM_LIBRARY_DIRS})
+    target_link_libraries(sisome-scan PRIVATE clang-cpp LLVM)
+    # The tool needs its clang's builtin headers and an SDK to parse sources.
+    set(SISOME_SCAN_RESOURCE_DIR
+        ${LLVM_LIBRARY_DIRS}/clang/${LLVM_VERSION_MAJOR})
+    execute_process(COMMAND xcrun --show-sdk-path
+        OUTPUT_VARIABLE SISOME_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(SISOME_SCAN_EXTRA_FLAGS
+        -resource-dir ${SISOME_SCAN_RESOURCE_DIR} -isysroot ${SISOME_SDK_PATH})
+    message(STATUS "sisome: using libTooling scanner (LLVM ${LLVM_VERSION_MAJOR})")
+else()
+    message(STATUS "sisome: LLVM/Clang dev libs not found — using the Python scanner")
+endif()
 
 add_library(sisome STATIC src/sisome_impl.cpp src/sisome_window.mm)
 target_compile_features(sisome PUBLIC cxx_std_20)
@@ -50,7 +78,20 @@ set_tests_properties(window waves PROPERTIES ENVIRONMENT "SISOME_FRAMES=60")
 add_test(NAME reload_starts COMMAND $<TARGET_FILE:reload> 3)
 set_tests_properties(reload_starts PROPERTIES
     PASS_REGULAR_EXPRESSION "reload: out\\[1\\] = 1")
-add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.py
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/sisome_scan.py
-    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Diagnostics run against whichever scanner the build uses; parity checks the
+# libTooling scanner against the Python reference (only when both exist).
+if (TARGET sisome-scan)
+    add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.py
+        $<TARGET_FILE:sisome-scan>
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${SISOME_SCAN_EXTRA_FLAGS})
+    add_test(NAME scanner_parity COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/parity.py
+        $<TARGET_FILE:sisome-scan>
+        ${CMAKE_CURRENT_SOURCE_DIR} ${SISOME_SCAN_EXTRA_FLAGS})
+else()
+    add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/sisome_scan.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+endif()

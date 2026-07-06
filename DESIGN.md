@@ -58,14 +58,19 @@ main.cpp ────────┤      └─► sisome.gen.h  (kernel descri
                         runtime matches call sites, binds captures ◄┘
 ```
 
-### 1. Finding kernels (`sisome_scan.py`)
+### 1. Finding kernels (two scanners, one contract)
 
-The scanner runs `clang++ -Xclang -ast-dump=json` on the *same translation
-unit* the host compiler builds, and walks the JSON for
-`CXXMemberCallExpr` nodes calling `kernel` on an `sm::device`. One subtlety:
-clang emits source locations differentially (file/line omitted when unchanged
-since the previously printed location), so the tree is walked once in document
-order to materialize absolute locations.
+The production scanner is `tools/sisome-scan.cpp`, a clang **libTooling**
+binary (~5MB against Homebrew LLVM's `libclang-cpp`): it parses the same
+translation unit the host compiler builds and walks the real AST for
+`CXXMemberCallExpr` nodes calling `kernel`/`kernel_tg`/`pipeline` on an
+`sm::device`. `tools/sisome_scan.py` — the original JSON-AST prototype — is
+kept as the **reference and fallback** implementation (used automatically
+when LLVM dev libs are absent), and a `scanner_parity` test holds the two to
+identical outputs across every example: same manifests, same headers, same
+MSL modulo float-literal spelling. The JSON path has one subtlety worth
+remembering: clang emits source locations differentially, so the tree is
+walked once in document order to materialize absolute locations.
 
 `include/sisome.hpp` is deliberately **Metal-free** — all Metal work lives
 behind non-template member functions compiled once in `src/sisome_impl.cpp`.
@@ -245,12 +250,15 @@ output of the same closure.
 * **CMake custom-command chain over a driver CLI** — `sisome_add_executable()`
   in `cmake/sisome.cmake` wires scan → metal → metallib → host compile; the
   generated header is force-included (`-include`) so user sources stay clean.
-* **JSON AST dump over libTooling (for now)** — zero LLVM build dependency and
-  fast iteration. The scanner is ~600 lines of Python. The known ceiling:
-  computing layouts *ourselves* only works while captures are scalars and
-  single-pointer handles. When captures grow to nested user structs, move to
-  libTooling and ask `ASTContext::getASTRecordLayout()` for the truth. The
-  `sizeof` runtime check means outgrowing the ceiling is detected, not silent.
+* **libTooling production scanner, Python reference** — the prototype was
+  built on `clang -ast-dump=json` (zero LLVM dependency, fast iteration); the
+  production tool is C++ against libclang-cpp. What the port bought: closure
+  and struct layouts come from `ASTContext::getASTRecordLayout()` — the
+  compiler's own truth — so `alignas`/`#pragma pack` structs are *detected
+  and rejected* instead of assumed natural; and scans dropped from ~8s to
+  ~0.5s, which is what makes hot reload feel instant. The Python scanner
+  stays as the fallback (no LLVM libs needed) and as executable
+  documentation; the `scanner_parity` test keeps both honest.
 * **Metallib discovery by convention** — `<executable>.metallib` next to the
   binary, overridable via `sm::device{path}`.
 * **One translation unit per executable** — it's the project name. Multi-TU
@@ -303,5 +311,7 @@ output of the same closure.
    ✅ working
 8. ~~**Threadgroup compute**: `kernel_tg`, `sm::shared` arrays, barriers,
    exact CPU emulation via lane threads.~~ ✅ working
-9. **QoL**: blending/MRT, more pixel formats, window input, disk pipeline
-   cache, richer diagnostics, libTooling port, multi-TU.
+9. ~~**libTooling port**: exact layouts via `getASTRecordLayout()`, ~10x
+   faster scans, parity-tested against the Python reference.~~ ✅ working
+10. **QoL**: blending/MRT, more pixel formats, window input, disk pipeline
+    cache, richer diagnostics, multi-TU.
