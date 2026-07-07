@@ -22,7 +22,7 @@ if (SISOME_LIBTOOLING AND Clang_FOUND)
     add_executable(sisome-scan tools/sisome-scan.cpp)
     target_compile_features(sisome-scan PRIVATE cxx_std_20)
     target_compile_options(sisome-scan PRIVATE -fno-rtti)
-    target_include_directories(sisome-scan PRIVATE
+    target_include_directories(sisome-scan SYSTEM PRIVATE
         ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
     target_link_directories(sisome-scan PRIVATE ${LLVM_LIBRARY_DIRS})
     target_link_libraries(sisome-scan PRIVATE clang-cpp LLVM)
@@ -31,8 +31,18 @@ if (SISOME_LIBTOOLING AND Clang_FOUND)
         ${LLVM_LIBRARY_DIRS}/clang/${LLVM_VERSION_MAJOR})
     execute_process(COMMAND xcrun --show-sdk-path
         OUTPUT_VARIABLE SISOME_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
+    # Parse with LLVM's own libc++ headers (not the SDK's): an out-of-tree
+    # tool doesn't sit next to its driver, so the driver-relative c++/v1
+    # discovery fails and mixing the SDK's newer libc++ with an older clang
+    # breaks (e.g. <random> vs INFINITY).
+    get_filename_component(SISOME_LLVM_PREFIX ${LLVM_LIBRARY_DIRS} DIRECTORY)
+    # The macOS SDK's math.h delegates INFINITY/NAN to clang's builtin
+    # <float.h> when present; open-source clang predates that contract, so
+    # supply them for the parse (host compilation is unaffected).
     set(SISOME_SCAN_EXTRA_FLAGS
-        -resource-dir ${SISOME_SCAN_RESOURCE_DIR} -isysroot ${SISOME_SDK_PATH})
+        -resource-dir ${SISOME_SCAN_RESOURCE_DIR} -isysroot ${SISOME_SDK_PATH}
+        -nostdinc++ -isystem ${SISOME_LLVM_PREFIX}/include/c++/v1
+        "-DINFINITY=__builtin_inff()" "-DNAN=__builtin_nanf(\"\")")
     message(STATUS "sisome: using libTooling scanner (LLVM ${LLVM_VERSION_MAJOR})")
 else()
     message(STATUS "sisome: LLVM/Clang dev libs not found — using the Python scanner")
@@ -62,6 +72,7 @@ add_subdirectory(examples/triangle)
 add_subdirectory(examples/window)
 add_subdirectory(examples/waves)
 add_subdirectory(examples/reduce)
+add_subdirectory(examples/galaxy)
 
 # Every example is self-verifying (exit code). The window test renders real
 # frames to a real window for ~1 second; the reload test only checks that the
@@ -74,7 +85,8 @@ add_test(NAME triangle COMMAND $<TARGET_FILE:triangle>)
 add_test(NAME reduce COMMAND $<TARGET_FILE:reduce>)
 add_test(NAME window COMMAND $<TARGET_FILE:window>)
 add_test(NAME waves COMMAND $<TARGET_FILE:waves>)
-set_tests_properties(window waves PROPERTIES ENVIRONMENT "SISOME_FRAMES=60")
+add_test(NAME galaxy COMMAND $<TARGET_FILE:galaxy>)
+set_tests_properties(window waves galaxy PROPERTIES ENVIRONMENT "SISOME_FRAMES=60")
 add_test(NAME reload_starts COMMAND $<TARGET_FILE:reload> 3)
 set_tests_properties(reload_starts PROPERTIES
     PASS_REGULAR_EXPRESSION "reload: out\\[1\\] = 1")

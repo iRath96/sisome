@@ -40,6 +40,13 @@ the scanner when the source changes and swaps recompiled kernels into the
 running process — body edits reload live; capture changes are detected and
 ask for a rebuild. See [DESIGN.md](DESIGN.md) for how it all works.
 
+The showcase is [examples/galaxy](examples/galaxy/main.cpp): an interactive
+16,384-body galaxy — tiled all-pairs gravity in threadgroup memory (~268M
+interactions/frame at ~120 fps), additive-blended star sprites, a mouse-drag
+attractor, and a hot-reloadable force law — that **self-tests its own physics
+at startup** by running the identical closure on the CPU and demanding
+bit-exact agreement with the GPU.
+
 ## Build & run
 
 Requires: macOS with Xcode command-line tools (clang + Metal toolchain),

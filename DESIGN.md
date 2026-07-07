@@ -146,10 +146,14 @@ vectors are built on. That buys, with zero wrapper code:
   cross the boundary by memcpy, in closures and in buffers alike.
 
 `sm::dot/cross/length/normalize/...` have real host implementations in the
-header; inside kernels the transpiler maps the calls by name onto Metal
-builtins. Shaders are compiled with `-fno-fast-math` so both sides compute
-the same values — the particles example is bit-exact across 60 simulated
-frames on 100k particles.
+header; inside kernels the transpiler emits **deterministic MSL mirrors** of
+that exact arithmetic rather than calling Metal's builtins — builtin
+`dot`/`length` summation order is unspecified, and the galaxy demo's startup
+self-test caught it drifting from the host by 1 ULP. With the mirrors plus
+`-fno-fast-math -ffp-contract=off` on both sides, "the same closure computes
+the same bits" holds literally: the particles sim, the tree reduction, the
+16k-body galaxy step, and even the entire raymarched image are bit-exact
+between CPU and GPU.
 
 User POD structs work in captures and as buffer elements: the scanner finds
 the `CXXRecordDecl` in the same TU, checks clang's own `isPOD` verdict (which
@@ -313,5 +317,15 @@ output of the same closure.
    exact CPU emulation via lane threads.~~ ✅ working
 9. ~~**libTooling port**: exact layouts via `getASTRecordLayout()`, ~10x
    faster scans, parity-tested against the Python reference.~~ ✅ working
-10. **QoL**: blending/MRT, more pixel formats, window input, disk pipeline
-    cache, richer diagnostics, multi-TU.
+10. ~~**Galaxy demo** (examples/galaxy): interactive 16k-body tiled N-body
+    with a kernel-factory idiom and a bit-exact CPU/GPU startup self-test.
+    Drove three additions — window input (mouse/keys), blend modes with
+    no-depth-write, and the deterministic geometry mirrors.~~ ✅ working
+11. **Uncovered by the galaxy demo, not yet built**: instanced/point
+    rendering (sprites currently spend 3 vertices per particle), atomics
+    (would unlock spatial binning and histograms), GPU frame timing for a
+    real HUD, HDR bloom as a post pass, deterministic matrix ops (matrix
+    math still uses MSL builtins — fine for rendering, would drift in a
+    bit-exact compute test).
+12. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
+    diagnostics, multi-TU.

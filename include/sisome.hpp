@@ -150,6 +150,10 @@ inline float4x4 look_at(float3 eye, float3 center, float3 up) {
 // A POD description; capturing one binds a cached MTLSamplerState at dispatch.
 enum class filter : uint { nearest = 0, linear = 1 };
 enum class address : uint { clamp_to_edge = 0, repeat = 1 };
+
+// Color blending for draw()/draw_indexed(). Blending draws keep the depth
+// test but disable depth writes (blended fragments shouldn't occlude).
+enum class blend : unsigned { none = 0, additive = 1, alpha = 2 };
 struct sampler {
     filter filt = filter::linear;
     address addr = address::clamp_to_edge;
@@ -483,15 +487,16 @@ public:
     // matching the target's size is managed internally.
     template <class VF, class FF>
     void draw(const pipeline_handle<VF, FF>& p, texture2d target, std::size_t vertex_count,
-              float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}) {
-        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear, nullptr);
+              float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}, blend b = blend::none) {
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear, nullptr, b);
     }
 
     // Indexed variant: the vertex lambda's parameter is the fetched index.
     template <class VF, class FF>
     void draw_indexed(const pipeline_handle<VF, FF>& p, texture2d target, buffer<uint> indices,
-                      std::size_t index_count, float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}) {
-        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, index_count, clear, indices.rec_);
+                      std::size_t index_count, float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f},
+                      blend b = blend::none) {
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, index_count, clear, indices.rec_, b);
     }
 
     // Runs the identical closure on the CPU — single-source debugging.
@@ -519,7 +524,7 @@ private:
     void dispatch_raw(const detail::KernelDesc* d, const void* closure, std::size_t n);
     void draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
                   detail::TexRec* target, std::size_t count, float4 clear,
-                  detail::BufRec* indices);
+                  detail::BufRec* indices, blend b);
     // Scale-blits a texture onto a CAMetalDrawable via an internal compute
     // kernel (compiled from source at first use) and presents it.
     void present_raw(detail::TexRec* src, void* drawable_texture, void* drawable);
@@ -546,6 +551,13 @@ public:
 
     bool frame();
     void present(device& dev, texture2d tex);
+
+    // Input, sampled during frame(): mouse position normalized to [0,1]²
+    // (top-left origin, matching texture coordinates), left button state,
+    // and currently-held ASCII keys (lowercase), e.g. win.key(' ').
+    float2 mouse() const;
+    bool mouse_down() const;
+    bool key(char c) const;
 
 private:
     struct Impl;

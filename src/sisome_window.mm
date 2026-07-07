@@ -11,6 +11,8 @@ namespace sm {
 struct window::Impl {
     NSWindow* win = nil;
     CAMetalLayer* layer = nil;
+    float2 mouse{0.5f, 0.5f};
+    bool keys[128] = {};
 };
 
 window::window(uint width, uint height, const char* title) : impl_(new Impl) {
@@ -57,10 +59,37 @@ bool window::frame() {
         while ((event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                             untilDate:nil
                                                inMode:NSDefaultRunLoopMode
-                                              dequeue:YES]))
+                                              dequeue:YES])) {
+            if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) {
+                NSString* chars = event.charactersIgnoringModifiers;
+                if (chars.length) {
+                    unichar c = [chars characterAtIndex:0];
+                    if (c < 128) impl_->keys[c] = event.type == NSEventTypeKeyDown;
+                }
+                continue;  // swallow key events (no responder chain = beeps)
+            }
             [NSApp sendEvent:event];
+        }
+        // Poll the pointer instead of tracking move events — simpler and it
+        // works even when the cursor enters from outside the window.
+        NSPoint p = [impl_->win mouseLocationOutsideOfEventStream];
+        NSRect bounds = impl_->win.contentView.bounds;
+        if (bounds.size.width > 0 && bounds.size.height > 0) {
+            impl_->mouse.x = float(p.x / bounds.size.width);
+            impl_->mouse.y = 1.0f - float(p.y / bounds.size.height);  // top-left origin
+        }
         return impl_->win.isVisible;
     }
+}
+
+float2 window::mouse() const { return impl_->mouse; }
+
+bool window::mouse_down() const {
+    return impl_->win.isKeyWindow && (NSEvent.pressedMouseButtons & 1) != 0;
+}
+
+bool window::key(char c) const {
+    return c >= 0 && impl_->keys[int(c)];
 }
 
 void window::present(device& dev, texture2d tex) {

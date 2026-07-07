@@ -12,6 +12,7 @@
 #include <barrier>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -209,10 +210,12 @@ struct device::Impl {
     std::vector<std::unique_ptr<float4[]>> tex_mirrors;
     std::unordered_map<unsigned, MTL::SamplerState*> samplers;  // key: filter | addr<<8
 
-    std::unordered_map<const detail::PipelineDesc*, MTL::RenderPipelineState*> rpsos;
+    std::map<std::pair<const detail::PipelineDesc*, unsigned>, MTL::RenderPipelineState*>
+        rpsos;  // keyed by (descriptor, blend mode)
     MTL::ComputePipelineState* present_pso = nullptr;
     std::unordered_map<std::uint64_t, MTL::Texture*> depth_texs;  // key: w<<32|h
     MTL::DepthStencilState* depth_state = nullptr;
+    MTL::DepthStencilState* depth_state_nowrite = nullptr;  // for blended draws
     MTL::Texture* depth_for(uint w, uint h);
 
     std::unordered_map<const detail::KernelDesc*, ShadowKernel> shadow;
@@ -259,6 +262,7 @@ device::~device() {
     if (impl_->present_pso) impl_->present_pso->release();
     for (auto& [_, t] : impl_->depth_texs) t->release();
     if (impl_->depth_state) impl_->depth_state->release();
+    if (impl_->depth_state_nowrite) impl_->depth_state_nowrite->release();
     for (auto& [_, s] : impl_->samplers) s->release();
     for (auto& [_, sk] : impl_->shadow) sk.lib->release();
     for (auto& [_, sp] : impl_->shadow_pipes) sp.lib->release();
@@ -497,9 +501,13 @@ bool device::apply_reload(const detail::ReloadInfo* ri) {
     for (std::size_t i = 0; i < baked_pipes.size(); ++i) {
         const detail::PipelineDesc* d = baked_pipes[i];
         const MPipe& m = fresh_pipes[i];
-        if (auto it = impl_->rpsos.find(d); it != impl_->rpsos.end()) {
-            it->second->release();
-            impl_->rpsos.erase(it);
+        for (auto it = impl_->rpsos.begin(); it != impl_->rpsos.end();) {
+            if (it->first.first == d) {
+                it->second->release();
+                it = impl_->rpsos.erase(it);
+            } else {
+                ++it;
+            }
         }
         if (auto it = impl_->shadow_pipes.find(d); it != impl_->shadow_pipes.end()) {
             it->second.lib->release();
@@ -656,7 +664,7 @@ MTL::Texture* device::Impl::depth_for(uint w, uint h) {
 
 void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
                       detail::TexRec* target, std::size_t n, float4 clear,
-                      detail::BufRec* indices) {
+                      detail::BufRec* indices, blend b) {
     if (n == 0) return;
     Pool pool;
 
@@ -669,7 +677,8 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
     }
 
     MTL::RenderPipelineState* pso;
-    if (auto it = impl_->rpsos.find(d); it != impl_->rpsos.end()) {
+    auto key = std::make_pair(d, unsigned(b));
+    if (auto it = impl_->rpsos.find(key); it != impl_->rpsos.end()) {
         pso = it->second;
     } else {
         MTL::Function* vf = lib->newFunction(NS::String::string(vs.entry, NS::UTF8StringEncoding));
@@ -680,7 +689,24 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
         MTL::RenderPipelineDescriptor* rd = MTL::RenderPipelineDescriptor::alloc()->init();
         rd->setVertexFunction(vf);
         rd->setFragmentFunction(ff);
-        rd->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA32Float);
+        MTL::RenderPipelineColorAttachmentDescriptor* ca = rd->colorAttachments()->object(0);
+        ca->setPixelFormat(MTL::PixelFormatRGBA32Float);
+        if (b != blend::none) {
+            ca->setBlendingEnabled(true);
+            ca->setRgbBlendOperation(MTL::BlendOperationAdd);
+            ca->setAlphaBlendOperation(MTL::BlendOperationAdd);
+            if (b == blend::additive) {
+                ca->setSourceRGBBlendFactor(MTL::BlendFactorOne);
+                ca->setDestinationRGBBlendFactor(MTL::BlendFactorOne);
+                ca->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
+                ca->setDestinationAlphaBlendFactor(MTL::BlendFactorOne);
+            } else {  // alpha
+                ca->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
+                ca->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+                ca->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
+                ca->setDestinationAlphaBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+            }
+        }
         rd->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
         NS::Error* err = nullptr;
         pso = impl_->dev->newRenderPipelineState(rd, &err);
@@ -690,7 +716,7 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
         if (!pso)
             throw std::runtime_error(std::string("sisome: render pipeline creation for '") +
                                      vs.entry + "' failed: " + error_text(err));
-        impl_->rpsos.emplace(d, pso);
+        impl_->rpsos.emplace(key, pso);
     }
 
     MTL::RenderPassDescriptor* rp = MTL::RenderPassDescriptor::renderPassDescriptor();
@@ -710,13 +736,16 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
         dd->setDepthCompareFunction(MTL::CompareFunctionLessEqual);
         dd->setDepthWriteEnabled(true);
         impl_->depth_state = impl_->dev->newDepthStencilState(dd);
+        dd->setDepthWriteEnabled(false);
+        impl_->depth_state_nowrite = impl_->dev->newDepthStencilState(dd);
         dd->release();
     }
 
     MTL::CommandBuffer* cb = impl_->queue->commandBuffer();
     MTL::RenderCommandEncoder* enc = cb->renderCommandEncoder(rp);
     enc->setRenderPipelineState(pso);
-    enc->setDepthStencilState(impl_->depth_state);
+    enc->setDepthStencilState(b == blend::none ? impl_->depth_state
+                                               : impl_->depth_state_nowrite);
 
     auto bind = [&](const StageView& s, const void* closure, bool vstage) {
         const auto* base = static_cast<const unsigned char*>(closure);

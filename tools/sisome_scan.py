@@ -210,6 +210,7 @@ class TypeSystem:
         self.record_index = record_index or {}  # name -> [CXXRecordDecl, ...]
         self.records = {}       # name -> {"size", "align", "msl_def"}
         self.record_order = []  # emission order, dependencies first
+        self.geom_used = False  # emit the deterministic geometry preamble?
 
     def canon(self, qual_type):
         t = re.sub(r"\bsm::", "", strip_type(qual_type))
@@ -576,19 +577,42 @@ def analyze_pipeline(call, source_base):
 # ---------------------------------------------------------------------------
 
 MATH_FNS = {
-    "sqrt": "sqrt", "sqrtf": "sqrt", "rsqrt": "rsqrt",
-    "sin": "sin", "cos": "cos", "tan": "tan",
-    "exp": "exp", "exp2": "exp2", "log": "log", "log2": "log2",
-    "pow": "pow", "fmod": "fmod",
-    "fabs": "abs", "fabsf": "abs", "abs": "abs",
-    "fmin": "min", "fminf": "min", "min": "min",
-    "fmax": "max", "fmaxf": "max", "max": "max",
-    "floor": "floor", "ceil": "ceil", "round": "round",
-    "clamp": "clamp", "mix": "mix", "saturate": "saturate",
-    # sm:: geometry library (host implementations in sisome.hpp)
-    "dot": "dot", "cross": "cross", "length": "length",
-    "normalize": "normalize", "distance": "distance", "transpose": "transpose",
+    "sqrt": "metal::sqrt", "sqrtf": "metal::sqrt", "rsqrt": "metal::rsqrt",
+    "sin": "metal::sin", "cos": "metal::cos", "tan": "metal::tan",
+    "exp": "metal::exp", "exp2": "metal::exp2",
+    "log": "metal::log", "log2": "metal::log2",
+    "pow": "metal::pow", "fmod": "metal::fmod",
+    "fabs": "metal::abs", "fabsf": "metal::abs", "abs": "metal::abs",
+    "fmin": "metal::min", "fminf": "metal::min", "min": "metal::min",
+    "fmax": "metal::max", "fmaxf": "metal::max", "max": "metal::max",
+    "floor": "metal::floor", "ceil": "metal::ceil", "round": "metal::round",
+    "clamp": "metal::clamp", "saturate": "metal::saturate",
+    "transpose": "metal::transpose",
+    # sm:: geometry maps onto emitted mirrors of the host arithmetic, NOT the
+    # Metal builtins — builtin dot/length summation order is unspecified, and
+    # a 1-ULP difference there breaks the bit-exact CPU/GPU promise.
+    "dot": "sm_dot", "cross": "sm_cross", "length": "sm_length",
+    "normalize": "sm_normalize", "distance": "sm_distance", "mix": "sm_mix",
 }
+
+GEOM_PREAMBLE = """\
+// deterministic mirrors of the sm:: host geometry (bit-exact CPU/GPU)
+inline float sm_dot(float2 a, float2 b) { return a.x * b.x + a.y * b.y; }
+inline float sm_dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline float sm_dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+inline float sm_length(float2 v) { return metal::sqrt(sm_dot(v, v)); }
+inline float sm_length(float3 v) { return metal::sqrt(sm_dot(v, v)); }
+inline float sm_length(float4 v) { return metal::sqrt(sm_dot(v, v)); }
+inline float2 sm_normalize(float2 v) { return v / sm_length(v); }
+inline float3 sm_normalize(float3 v) { return v / sm_length(v); }
+inline float4 sm_normalize(float4 v) { return v / sm_length(v); }
+inline float sm_distance(float2 a, float2 b) { return sm_length(a - b); }
+inline float sm_distance(float3 a, float3 b) { return sm_length(a - b); }
+inline float sm_distance(float4 a, float4 b) { return sm_length(a - b); }
+inline float3 sm_cross(float3 a, float3 b) { return a.yzx * b.zxy - a.zxy * b.yzx; }
+template <typename T>
+inline T sm_mix(T a, T b, float t) { return a + (b - a) * t; }
+"""
 
 TRANSPARENT_EXPRS = {
     "ExprWithCleanups", "MaterializeTemporaryExpr",
@@ -815,7 +839,9 @@ class Transpiler:
         # Resolve the callee before touching the arguments, so unsupported
         # functions get the pointed message (not an error about their args).
         if name in MATH_FNS:
-            target = f"metal::{MATH_FNS[name]}"
+            target = MATH_FNS[name]
+            if target.startswith("sm_"):
+                TS.geom_used = True
         else:
             target = transpile_function(ref.get("id"), n)
             if not target:
@@ -1057,6 +1083,8 @@ def emit_metal(stages, path):
              "#include <metal_stdlib>",
              "using namespace metal;",
              ""]
+    if TS.geom_used:
+        parts.append(GEOM_PREAMBLE)
     for name in TS.record_order:  # dependencies first
         parts.append(TS.msl_def(name))
         parts.append("")
