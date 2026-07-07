@@ -73,6 +73,7 @@ add_subdirectory(examples/window)
 add_subdirectory(examples/waves)
 add_subdirectory(examples/reduce)
 add_subdirectory(examples/galaxy)
+add_subdirectory(examples/histogram)
 
 # Every example is self-verifying (exit code). The window test renders real
 # frames to a real window for ~1 second; the reload test only checks that the
@@ -83,6 +84,7 @@ add_test(NAME render COMMAND $<TARGET_FILE:render>)
 add_test(NAME texture COMMAND $<TARGET_FILE:texture>)
 add_test(NAME triangle COMMAND $<TARGET_FILE:triangle>)
 add_test(NAME reduce COMMAND $<TARGET_FILE:reduce>)
+add_test(NAME histogram COMMAND $<TARGET_FILE:histogram>)
 add_test(NAME window COMMAND $<TARGET_FILE:window>)
 add_test(NAME waves COMMAND $<TARGET_FILE:waves>)
 add_test(NAME galaxy COMMAND $<TARGET_FILE:galaxy>)

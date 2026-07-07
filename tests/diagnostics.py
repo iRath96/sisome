@@ -111,6 +111,15 @@ int main() {
 }""",
         "not supported in GPU kernels"),
 
+    "atomic_captured_directly": (
+        """int main() {
+    sm::device dev;
+    sm::buffer<float> out = dev.alloc<float>(8);
+    sm::atomic<sm::uint> counter{0u};
+    auto k = dev.kernel([=](sm::uint i) { out[i] = float(counter.load()); });
+}""",
+        "buffer or sm::shared element"),
+
     "varyings_missing_position": (
         """struct V { sm::float3 color; };
 int main() {

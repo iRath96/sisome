@@ -235,6 +235,9 @@ class TypeSystem:
             raise ScanError("buffers, textures and samplers can only be directly "
                             "captured variables of a kernel (not struct fields or "
                             "helper-function parameters)", node)
+        if t.startswith("atomic<") or t == "atomic":
+            raise ScanError("sm::atomic only works as a buffer or sm::shared "
+                            "element type", node)
         name = t.split("::")[-1]
         if name in self.records or name in self.record_index:
             return self.record(name, node)
@@ -304,11 +307,24 @@ SOURCE_BYTES = b""
 SOURCE_BASE = ""
 
 
+def elem_msl(qual_type, node=None):
+    """MSL spelling of a buffer/shared element type, including atomics."""
+    canon = TS.canon(qual_type)
+    m = re.match(r"atomic<(.+)>$", canon)
+    if m:
+        inner = TS.canon(m.group(1))
+        if inner not in ("uint", "int"):
+            raise ScanError(f"sm::atomic<{m.group(1)}> is not supported "
+                            f"(uint and int only)", node)
+        return f"atomic_{inner}"
+    return TS.info(qual_type, node)[0]
+
+
 def buffer_elem(qual_type, node=None):
     m = re.search(r"buffer<(.+)>\s*$", strip_type(qual_type))
     if not m:
         raise ScanError(f"unsupported buffer type '{qual_type}'", node)
-    return TS.info(m.group(1), node)[0]
+    return elem_msl(m.group(1), node)
 
 
 def collect_records(root, source_base):
@@ -621,6 +637,15 @@ TRANSPARENT_EXPRS = {
 
 CONSTS_VAR = "sm_c"
 
+ATOMIC_FNS = {
+    "fetch_add": "atomic_fetch_add_explicit",
+    "fetch_min": "atomic_fetch_min_explicit",
+    "fetch_max": "atomic_fetch_max_explicit",
+    "exchange": "atomic_exchange_explicit",
+    "load": "atomic_load_explicit",
+    "store": "atomic_store_explicit",
+}
+
 
 class Transpiler:
     """Emits MSL for one kernel body or one helper-function body. Tracks which
@@ -743,11 +768,20 @@ class Transpiler:
         callee = kids[0]
         method = callee.get("name") if callee.get("kind") == "MemberExpr" else None
         obj = children(callee)[0] if callee.get("kind") == "MemberExpr" else None
-        if obj is not None and TS.canon(obj.get("type", {}).get("qualType", "")) == "tg":
+        # Prefer the desugared spelling: accessor results come back as sugar
+        # like 'elem' (shared's member typedef), not 'sm::atomic<uint>'.
+        tobj = obj.get("type", {}) if obj is not None else {}
+        ocanon = TS.canon(tobj.get("desugaredQualType", tobj.get("qualType", "")))
+        if obj is not None and ocanon == "tg":
             if method == "barrier":
                 return "threadgroup_barrier(mem_flags::mem_threadgroup)"
             raise ScanError(f"sm::tg has no GPU method '{method}'", n)
-        if obj is not None and TS.canon(obj.get("type", {}).get("qualType", "")) == "texture2d":
+        if obj is not None and ocanon.startswith("atomic"):
+            if method not in ATOMIC_FNS:
+                raise ScanError(f"sm::atomic has no GPU method '{method}'", n)
+            args = "".join(f"{self.expr(a)}, " for a in kids[1:])
+            return f"{ATOMIC_FNS[method]}(&{self.expr(obj)}, {args}memory_order_relaxed)"
+        if obj is not None and ocanon == "texture2d":
             ref = find_first(obj, "DeclRefExpr")
             cap = self.tex_caps.get(ref["referencedDecl"]["id"]) if ref else None
             if cap is None:
@@ -902,7 +936,7 @@ class Transpiler:
                     if not (self.k and self.k.get("tg_size")):
                         raise ScanError("sm::shared requires a threadgroup kernel "
                                         "(dev.kernel_tg)", var)
-                    elem = TS.info(sh.group(1), var)[0]
+                    elem = elem_msl(sh.group(1), var)
                     self.known.add(var["id"])
                     lines.append(f"{pad}threadgroup {elem} {var['name']}[{sh.group(2)}];")
                     continue

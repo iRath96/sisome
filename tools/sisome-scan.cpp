@@ -184,6 +184,9 @@ public:
             fail(ctx, loc, "buffers, textures and samplers can only be directly "
                            "captured variables of a kernel (not struct fields or "
                            "helper-function parameters)");
+        if (t == "atomic")
+            fail(ctx, loc, "sm::atomic only works as a buffer or sm::shared "
+                           "element type");
         if (const auto* rd = qt.getCanonicalType()->getAsCXXRecordDecl())
             return record(rd, loc);
         fail(ctx, loc, "unsupported type '" + pretty + "' in GPU kernel");
@@ -261,6 +264,18 @@ public:
             qt.getCanonicalType()->getAsCXXRecordDecl());
         if (!spec || spec->getTemplateArgs().size() < 1) return QualType();
         return spec->getTemplateArgs()[0].getAsType();
+    }
+
+    // MSL spelling of a buffer/shared element type, including atomics.
+    std::string elemMsl(QualType qt, SourceLocation loc) {
+        if (canon(qt) == "atomic") {
+            std::string inner = canon(templateArg(qt));
+            if (inner != "uint" && inner != "int")
+                fail(ctx, loc, "sm::atomic<" + inner + "> is not supported "
+                               "(uint and int only)");
+            return "atomic_" + inner;
+        }
+        return info(qt, loc).msl;
     }
 };
 
@@ -558,6 +573,23 @@ std::string Transpiler::memberCall(const CXXMemberCallExpr* e) {
         if (method == "barrier") return "threadgroup_barrier(mem_flags::mem_threadgroup)";
         err(e, "sm::tg has no GPU method '" + method + "'");
     }
+    if (bt == "atomic") {
+        static const std::map<std::string, std::string> ATOMIC_FNS = {
+            {"fetch_add", "atomic_fetch_add_explicit"},
+            {"fetch_min", "atomic_fetch_min_explicit"},
+            {"fetch_max", "atomic_fetch_max_explicit"},
+            {"exchange", "atomic_exchange_explicit"},
+            {"load", "atomic_load_explicit"},
+            {"store", "atomic_store_explicit"},
+        };
+        auto it = ATOMIC_FNS.find(method);
+        if (it == ATOMIC_FNS.end())
+            err(e, "sm::atomic has no GPU method '" + method + "'");
+        std::string args;
+        for (unsigned i = 0; i < e->getNumArgs(); ++i)
+            args += expr(e->getArg(i)) + ", ";
+        return it->second + "(&" + expr(obj) + ", " + args + "memory_order_relaxed)";
+    }
     if (bt == "texture2d") {
         const auto* ref = dyn_cast<DeclRefExpr>(obj->IgnoreImplicit());
         Capture* cap = ref ? texCaps.count(ref->getDecl()) ? texCaps[ref->getDecl()]
@@ -708,9 +740,10 @@ void Transpiler::stmt(const Stmt* s, int indent, std::vector<std::string>& out) 
                     if (!arr)
                         fail(ctx, var->getLocation(),
                              "declare as sm::shared<float[256]>");
-                    TypeInfo ti = types.info(arr->getElementType(), var->getLocation());
+                    std::string elem =
+                        types.elemMsl(arr->getElementType(), var->getLocation());
                     known.insert(var);
-                    out.push_back(pad + "threadgroup " + ti.msl + " " +
+                    out.push_back(pad + "threadgroup " + elem + " " +
                                   var->getNameAsString() + "[" +
                                   std::to_string(arr->getSize().getZExtValue()) + "];");
                     continue;
@@ -934,7 +967,7 @@ struct Scan {
                 QualType elem = types.templateArg(qt);
                 if (elem.isNull())
                     fail(ctx, lam->getBeginLoc(), "unsupported buffer type");
-                cap.msl = types.info(elem, lam->getBeginLoc()).msl;
+                cap.msl = types.elemMsl(elem, lam->getBeginLoc());
                 // size stays 0 in the tables, matching the Python reference
             } else if (cn == "texture2d") {
                 cap.kind = Capture::Texture;

@@ -154,6 +154,32 @@ enum class address : uint { clamp_to_edge = 0, repeat = 1 };
 // Color blending for draw()/draw_indexed(). Blending draws keep the depth
 // test but disable depth writes (blended fragments shouldn't occlude).
 enum class blend : unsigned { none = 0, additive = 1, alpha = 2 };
+
+// --- atomics -----------------------------------------------------------------
+// Element type for sm::buffer / sm::shared: buffer<atomic<uint>> becomes
+// `device atomic_uint*` on the GPU; the host methods use real atomics, so the
+// same closure races correctly under dispatch_cpu. Deliberately integer-only:
+// integer add/min/max are order-independent, which preserves the bit-exact
+// CPU/GPU guarantee (float atomic sums would depend on scheduling).
+// exchange() results are scheduling-dependent — final memory state is not.
+template <class T>
+struct atomic {
+    static_assert(std::is_same_v<T, uint> || std::is_same_v<T, int>,
+                  "sm::atomic supports uint and int only (float atomics are not "
+                  "deterministic)");
+    T value;
+
+    T fetch_add(T x) { return __atomic_fetch_add(&value, x, __ATOMIC_RELAXED); }
+    T fetch_min(T x) { return __atomic_fetch_min(&value, x, __ATOMIC_RELAXED); }
+    T fetch_max(T x) { return __atomic_fetch_max(&value, x, __ATOMIC_RELAXED); }
+    T exchange(T x) { return __atomic_exchange_n(&value, x, __ATOMIC_RELAXED); }
+    T load() const { return __atomic_load_n(&value, __ATOMIC_RELAXED); }
+    void store(T x) { __atomic_store_n(&value, x, __ATOMIC_RELAXED); }
+};
+
+static_assert(sizeof(atomic<uint>) == 4 && alignof(atomic<uint>) == 4 &&
+              std::is_trivially_copyable_v<atomic<uint>>,
+              "sm::atomic must mirror MSL atomic_uint layout");
 struct sampler {
     filter filt = filter::linear;
     address addr = address::clamp_to_edge;
