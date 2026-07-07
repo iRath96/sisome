@@ -11,6 +11,7 @@ function(sisome_add_executable TARGET SRC)
     set(GEN_H ${GEN_DIR}/sisome.gen.h)
     set(GEN_METAL ${GEN_DIR}/shaders.metal)
     set(GEN_RELOAD ${GEN_DIR}/shaders.reload)
+    set(GEN_DEP ${GEN_DIR}/shaders.d)
     set(AIR ${GEN_DIR}/shaders.air)
     set(METALLIB ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}.metallib)
 
@@ -22,8 +23,10 @@ function(sisome_add_executable TARGET SRC)
                     --out-header ${GEN_H}
                     --out-metal ${GEN_METAL}
                     --out-reload ${GEN_RELOAD}
+                    --out-depfile ${GEN_DEP}
                     -- -std=c++20 -I${SISOME_ROOT}/include ${SISOME_SCAN_EXTRA_FLAGS}
             DEPENDS ${SRC_ABS} sisome-scan ${SISOME_ROOT}/include/sisome.hpp
+            DEPFILE ${GEN_DEP}
             COMMENT "sisome-scan: extracting GPU kernels from ${SRC}"
             VERBATIM)
     else()
@@ -34,10 +37,12 @@ function(sisome_add_executable TARGET SRC)
                     --out-header ${GEN_H}
                     --out-metal ${GEN_METAL}
                     --out-reload ${GEN_RELOAD}
+                    --out-depfile ${GEN_DEP}
                     -- -std=c++20 -I${SISOME_ROOT}/include
             DEPENDS ${SRC_ABS}
                     ${SISOME_ROOT}/tools/sisome_scan.py
                     ${SISOME_ROOT}/include/sisome.hpp
+            DEPFILE ${GEN_DEP}
             COMMENT "sisome-scan: extracting GPU kernels from ${SRC}"
             VERBATIM)
     endif()

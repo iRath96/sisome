@@ -95,7 +95,8 @@ commutativity — see examples/histogram), `sm::texture2d` + `sm::sampler`
 (with CPU-side bilinear emulation and lazy CPU⇄GPU coherence), arithmetic,
 `if`/`for`/`while`, `<cmath>`-style math, the
 `sm::dot/cross/length/normalize/...` geometry library, and plain helper
-functions defined in the same file (transpiled transitively, no annotations);
+functions from the same file or your own headers (transpiled transitively,
+no annotations — header edits hot-reload too);
 the scanner rejects anything else with a pointed error message. See
 [examples/particles](examples/particles/main.cpp),
 [examples/render](examples/render/main.cpp) — a GPU raymarcher printed as

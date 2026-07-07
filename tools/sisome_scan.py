@@ -28,10 +28,11 @@ class ScanError(Exception):
         loc = ""
         if node is not None:
             line = node_line(node)
+            file = node_file(node)
             if line is not None:
-                loc = f":{line}"
+                loc = f"{os.path.basename(file) if file else ''}:{line}"
         super().__init__(f"{loc}: {msg}" if loc else msg)
-        self.loc_suffix = loc
+        self.located = bool(loc)
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +95,28 @@ def normalize_locations(root):
                 walk(item)
 
     walk(root)
+
+
+def node_file(node):
+    rng = node.get("range") if isinstance(node, dict) else None
+    if rng and isinstance(rng.get("begin"), dict):
+        return rng["begin"].get("file")
+    loc = node.get("loc") if isinstance(node, dict) else None
+    if isinstance(loc, dict):
+        return loc.get("file")
+    return None
+
+
+def is_user_file(path):
+    """User code (eligible for transpilation) vs system/toolchain headers.
+    sisome.hpp is excluded: its functions are host-only unless whitelisted."""
+    if not path:
+        return False
+    if os.path.basename(path) == "sisome.hpp":
+        return False
+    p = path.replace("\\", "/")
+    return not any(m in p for m in ("/usr/include/", "/usr/lib/", ".sdk/",
+                                    "/c++/v1/", "/lib/clang/", "/Toolchains/"))
 
 
 def node_line(node):
@@ -250,7 +273,8 @@ class TypeSystem:
         decls = self.record_index.get(name, [])
         if not decls:
             raise ScanError(f"no definition found for struct '{name}' — GPU-shared "
-                            f"structs must be defined in this source file", node)
+                            f"structs must be defined in your own code (not a "
+                            f"system header)", node)
         if len(decls) > 1:
             raise ScanError(f"multiple structs named '{name}' — GPU-shared struct "
                             f"names must be unique", node)
@@ -273,6 +297,7 @@ class TypeSystem:
         size = max(align_up(offset, max_align), 1)
         self.records[name] = {"size": size, "align": max_align, "fields": fields,
                               "varyings": False}
+        CONTRIB.add(decl.get("loc", {}).get("file"))
         self.record_order.append(name)  # after fields: dependencies emit first
         return (name, size, max_align)
 
@@ -303,8 +328,19 @@ class FunctionRegistry:
 # Populated in main(); module-global so the transpiler can reach them.
 TS = TypeSystem()
 FUNCS = FunctionRegistry()
-SOURCE_BYTES = b""
 SOURCE_BASE = ""
+FILE_BYTES = {}  # path -> bytes, for source-text recovery (swizzles)
+
+
+def file_bytes(path):
+    if path not in FILE_BYTES:
+        try:
+            with open(path, "rb") as f:
+                FILE_BYTES[path] = f.read()
+        except OSError:
+            FILE_BYTES[path] = b""
+    return FILE_BYTES[path]
+CONTRIB = set()  # user files (beyond the main source) feeding the GPU code
 
 
 def elem_msl(qual_type, node=None):
@@ -328,7 +364,7 @@ def buffer_elem(qual_type, node=None):
 
 
 def collect_records(root, source_base):
-    """Index complete, named struct/class definitions from the main file."""
+    """Index complete, named struct/class definitions from user code."""
     index = {}
 
     def walk(node):
@@ -336,7 +372,7 @@ def collect_records(root, source_base):
             if node.get("kind") == "CXXRecordDecl" and node.get("completeDefinition") \
                     and node.get("name") and not node.get("isImplicit"):
                 loc_file = node.get("loc", {}).get("file")
-                if loc_file and os.path.basename(loc_file) == source_base:
+                if is_user_file(loc_file):
                     index.setdefault(node["name"], [])
                     if not any(d["id"] == node["id"] for d in index[node["name"]]):
                         index[node["name"]].append(node)
@@ -351,9 +387,9 @@ def collect_records(root, source_base):
 
 
 def collect_functions(root, source_base):
-    """Index free functions with bodies defined in the main file, keyed by
-    decl id. Call sites may reference a forward declaration's id, so entries
-    are also registered under previousDecl ids."""
+    """Index free functions with bodies defined in user code, keyed by decl
+    id. Call sites may reference a forward declaration's id, so entries are
+    also registered under previousDecl ids."""
     index = {}
 
     def walk(node):
@@ -362,7 +398,7 @@ def collect_functions(root, source_base):
                 loc_file = node.get("loc", {}).get("file")
                 has_body = any(isinstance(c, dict) and c.get("kind") == "CompoundStmt"
                                for c in node.get("inner", []))
-                if has_body and loc_file and os.path.basename(loc_file) == source_base:
+                if has_body and is_user_file(loc_file):
                     index[node["id"]] = node
                     if node.get("previousDecl"):
                         index[node["previousDecl"]] = node
@@ -842,12 +878,11 @@ class Transpiler:
         # text — the range's end location is exactly the accessor token.
         (base,) = children(n)
         end = n.get("range", {}).get("end", {})
-        off, tok_len = end.get("offset"), end.get("tokLen")
-        if off is None or tok_len is None or \
-                os.path.basename(end.get("file") or "") != SOURCE_BASE:
+        off, tok_len, path = end.get("offset"), end.get("tokLen"), end.get("file")
+        if off is None or tok_len is None or not path:
             raise ScanError("cannot recover vector swizzle (is the kernel inside "
                             "a macro?)", n)
-        swizzle = SOURCE_BYTES[off:off + tok_len].decode("utf-8", "replace")
+        swizzle = file_bytes(path)[off:off + tok_len].decode("utf-8", "replace")
         if not re.fullmatch(r"[xyzwrgba]{1,4}", swizzle):
             raise ScanError(f"unexpected vector accessor '{swizzle}'", n)
         return f"{self.expr(base)}.{swizzle}"
@@ -1121,6 +1156,7 @@ def transpile_function(decl_id, call_node):
     FUNCS.in_progress.discard(node["id"])
     FUNCS.done[decl_id] = FUNCS.done[node["id"]] = name
     FUNCS.texts.append(text)  # after the body: callees emitted first
+    CONTRIB.add(node.get("loc", {}).get("file"))
     return name
 
 
@@ -1169,6 +1205,9 @@ def emit_manifest(kernels, pipelines, path):
     """Reload sidecar: the same binding tables as the generated header, in a
     trivially parseable text form the runtime re-reads after a rescan."""
     lines = ["sisome-reload-v1"]
+    for f in sorted(os.path.abspath(f) for f in CONTRIB
+                    if f and os.path.basename(f) != SOURCE_BASE):
+        lines.append(f"watch {f}")  # hot reload also polls these headers
     for k in kernels:
         lines.extend(manifest_stage_lines("kernel", k))
     for p in pipelines:
@@ -1259,18 +1298,21 @@ def main():
     ap.add_argument("--out-metal", required=True)
     ap.add_argument("--out-reload", default=None,
                     help="reload manifest path (default: <out-metal>.reload)")
+    ap.add_argument("--out-depfile", default=None,
+                    help="write a make-style depfile listing included headers")
     ap.add_argument("clang_args", nargs="*",
                     help="flags after '--' are forwarded to clang")
     args = ap.parse_args()
+    args.source = os.path.abspath(args.source)  # stable paths in the AST
     if args.out_reload is None:
         args.out_reload = args.out_metal + ".reload"
 
     source_base = os.path.basename(args.source)
     try:
-        global TS, FUNCS, SOURCE_BYTES, SOURCE_BASE
+        global TS, FUNCS, SOURCE_BASE
+        CONTRIB.clear()
+        FILE_BYTES.clear()
         SOURCE_BASE = source_base
-        with open(args.source, "rb") as f:
-            SOURCE_BYTES = f.read()
         ast = dump_ast(args.source, args.clang_args)
         normalize_locations(ast)
         TS = TypeSystem(collect_records(ast, source_base))
@@ -1310,9 +1352,14 @@ def main():
                 [f"{p['vs']['entry']}+{p['fs']['entry']}" for p in pipelines]
         print(f"sisome-scan: {source_base}: {len(kernels)} kernel(s), "
               f"{len(pipelines)} pipeline(s): " + ", ".join(names))
+        if args.out_depfile:
+            subprocess.run(["xcrun", "clang++", *args.clang_args, "-MM",
+                            "-MT", args.out_header, "-MF", args.out_depfile,
+                            args.source], capture_output=True)
     except ScanError as e:
-        sys.stderr.write(f"{source_base}{e}\n" if str(e).startswith(":")
-                         else f"sisome-scan error: {e}\n")
+        located = getattr(e, "located", False) or str(e).startswith(":")
+        msg = f"{source_base}{e}" if str(e).startswith(":") else str(e)
+        sys.stderr.write(f"{msg}\n" if located else f"sisome-scan error: {msg}\n")
         sys.exit(1)
 
 

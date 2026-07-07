@@ -228,6 +228,8 @@ struct device::Impl {
     std::unordered_map<const detail::PipelineDesc*, ShadowPipeline> shadow_pipes;
     bool reload_init = false;
     std::filesystem::file_time_type source_seen{}, manifest_seen{}, metal_seen{};
+    // headers feeding the GPU code (manifest 'watch' lines) — polled too
+    std::vector<std::pair<std::string, std::filesystem::file_time_type>> watch;
 };
 
 namespace {
@@ -359,6 +361,19 @@ std::filesystem::file_time_type mtime_of(const char* path) {
     auto t = std::filesystem::last_write_time(path, ec);
     return ec ? std::filesystem::file_time_type{} : t;
 }
+
+std::vector<std::pair<std::string, std::filesystem::file_time_type>>
+load_watch_list(const char* manifest) {
+    std::vector<std::pair<std::string, std::filesystem::file_time_type>> out;
+    std::ifstream mf(manifest);
+    std::string line;
+    while (std::getline(mf, line))
+        if (line.rfind("watch ", 0) == 0) {
+            std::string path = line.substr(6);
+            out.emplace_back(path, mtime_of(path.c_str()));
+        }
+    return out;
+}
 }  // namespace
 
 bool device::poll_reload() {
@@ -370,12 +385,22 @@ bool device::poll_reload() {
         impl_->source_seen = mtime_of(ri->source);
         impl_->manifest_seen = mtime_of(ri->manifest);
         impl_->metal_seen = mtime_of(ri->metal);
+        impl_->watch = load_watch_list(ri->manifest);
     }
 
-    // Source edited? Re-run the scanner (it rewrites metal/manifest only when
-    // their content actually changes).
+    // Source (or a contributing header) edited? Re-run the scanner (it
+    // rewrites metal/manifest only when their content actually changes).
+    bool edited = false;
     if (auto smt = mtime_of(ri->source); smt != impl_->source_seen) {
         impl_->source_seen = smt;
+        edited = true;
+    }
+    for (auto& [path, seen] : impl_->watch)
+        if (auto wmt = mtime_of(path.c_str()); wmt != seen) {
+            seen = wmt;
+            edited = true;
+        }
+    if (edited) {
         std::string cmd = std::string(ri->rescan) + " 2>&1";
         std::string out;
         FILE* p = popen(cmd.c_str(), "r");
@@ -394,6 +419,7 @@ bool device::poll_reload() {
     if (mmt == impl_->manifest_seen && gmt == impl_->metal_seen) return false;
     impl_->manifest_seen = mmt;
     impl_->metal_seen = gmt;
+    impl_->watch = load_watch_list(ri->manifest);  // the set may have changed
     return apply_reload(ri);
 }
 

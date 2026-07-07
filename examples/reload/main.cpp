@@ -4,6 +4,8 @@
 // ask for a rebuild instead.
 #include <sisome.hpp>
 
+#include "tweak.hpp"  // the hot-reloadable body lives in a header
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +24,7 @@ int main(int argc, char** argv) {
         dev.poll_reload();
 
         auto k = dev.kernel([=](sm::uint i) {
-            out[i] = float(i) * 1.0f;  // <-- edit this line while running
+            out[i] = tweak(float(i));  // <-- or edit tweak.hpp while running
         });
         dev.dispatch(k, 8);
         float v = dev.read(out)[1];

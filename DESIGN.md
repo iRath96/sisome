@@ -116,10 +116,16 @@ decl-id map classifies each name: buffer capture → parameter name, scalar
 capture → `sm_c.<name>`, locals/thread-index → verbatim. The supported subset
 today: arithmetic, comparisons, assignments, `if`/`for`/`while`/`do`,
 locals, casts, buffer indexing, a whitelist of `<cmath>`-style calls mapped to
-Metal builtins — and calls to **plain functions defined in the same file**,
-which are transpiled transitively on first use. No `SM_FUNC` annotation turned
-out to be needed: the scanner owns the whole AST, so "you called it from a
-kernel and it lives in this file" is marker enough. Helpers take value
+Metal builtins — and calls to **plain functions defined in your own code**,
+which are transpiled transitively on first use. "Your own code" means the
+scanned file or any non-system header (`#include` is textual inclusion, so
+every definition is already in the TU's AST — eligibility is a filter, not a
+mechanism; system headers and sisome.hpp itself stay host-only). No `SM_FUNC`
+annotation turned out to be needed: the scanner owns the whole AST, so "you
+called it from a kernel and it lives in your code" is marker enough. The
+scanner emits a depfile so builds re-scan when helper headers change, and the
+reload manifest lists them as watch entries so editing a header hot-reloads
+exactly like editing the kernel. Helpers take value
 parameters, may call each other, and stay ordinary host functions too (which
 is what keeps `dispatch_cpu` working). Recursion is rejected at scan time —
 GPUs can't recurse anyway.
@@ -285,7 +291,8 @@ output of the same closure.
   same texture; ping-ponging one texture between CPU and GPU writers works
   through the lazy sync but concurrent mixed writes are undefined.
 * Helper functions take value parameters only (no buffers/textures/references),
-  must live in the scanned file, and cannot recurse.
+  must live in your own code (the scanned file or non-system headers), and
+  cannot recurse.
 * Resource lifetime: the device owns all buffers/textures until destruction;
   `dev.free(handle)` releases GPU memory early. Handles are plain values —
   using one after free() throws a pointed error at dispatch, and host-side

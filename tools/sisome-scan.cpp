@@ -45,24 +45,52 @@ using namespace clang;
 namespace {
 
 struct Options {
-    std::string source, outHeader, outMetal, outReload;
+    std::string source, outHeader, outMetal, outReload, outDepfile;
     std::vector<std::string> clangArgs;
     std::string rescanCmd;  // this invocation, shell-quoted, for hot reload
 };
 
 Options g_opts;
 bool g_failed = false;
+std::set<std::string> g_contrib;  // user files (beyond main) feeding GPU code
 
 struct ScanError {
     std::string msg;
     unsigned line = 0;  // 0 = no location
+    std::string file;   // basename of the location's file
 };
 
 [[noreturn]] void fail(ASTContext& ctx, SourceLocation loc, const std::string& msg) {
     unsigned line = 0;
-    if (loc.isValid())
-        line = ctx.getSourceManager().getExpansionLineNumber(loc);
-    throw ScanError{msg, line};
+    std::string file;
+    if (loc.isValid()) {
+        SourceManager& sm = ctx.getSourceManager();
+        line = sm.getExpansionLineNumber(loc);
+        file = llvm::sys::path::filename(sm.getFilename(sm.getExpansionLoc(loc))).str();
+    }
+    throw ScanError{msg, line, file};
+}
+
+// User code (eligible for transpilation) vs system/toolchain headers.
+// sisome.hpp is excluded: its functions are host-only unless whitelisted.
+bool isUserFile(ASTContext& ctx, SourceLocation loc) {
+    SourceManager& sm = ctx.getSourceManager();
+    SourceLocation e = sm.getExpansionLoc(loc);
+    if (sm.isInSystemHeader(e)) return false;
+    llvm::StringRef name = sm.getFilename(e);
+    if (name.empty()) return false;
+    if (llvm::sys::path::filename(name) == "sisome.hpp") return false;
+    return true;
+}
+
+void trackContrib(ASTContext& ctx, SourceLocation loc) {
+    SourceManager& sm = ctx.getSourceManager();
+    llvm::StringRef name = sm.getFilename(sm.getExpansionLoc(loc));
+    if (!name.empty() && !sm.isInMainFile(sm.getExpansionLoc(loc))) {
+        llvm::SmallString<256> abs(name);
+        llvm::sys::fs::make_absolute(abs);
+        g_contrib.insert(std::string(abs));
+    }
 }
 
 unsigned alignUp(unsigned x, unsigned a) { return (x + a - 1) / a * a; }
@@ -203,13 +231,10 @@ public:
             return {name, it->second.size, it->second.align};
         }
         const CXXRecordDecl* def = rd->getDefinition();
-        if (!def)
+        if (!def || !isUserFile(ctx, def->getLocation()))
             fail(ctx, loc, "no definition found for struct '" + name + "' — GPU-shared "
-                           "structs must be defined in this source file");
-        SourceManager& sm = ctx.getSourceManager();
-        if (!sm.isInMainFile(sm.getExpansionLoc(def->getLocation())))
-            fail(ctx, loc, "no definition found for struct '" + name + "' — GPU-shared "
-                           "structs must be defined in this source file");
+                           "structs must be defined in your own code (not a "
+                           "system header)");
         if (def->getNumBases() != 0 || !def->isPOD())
             fail(ctx, loc, "struct '" + name + "' must be POD to cross the GPU boundary "
                            "(no base classes, virtuals, or user-declared special "
@@ -243,6 +268,7 @@ public:
                  "#pragma pack?) — it cannot be mirrored in MSL");
         info.size = natSize;
         info.align = maxAlign;
+        trackContrib(ctx, def->getLocation());
         records.emplace(name, std::move(info));
         order.push_back(name);  // after fields: dependencies emit first
         return {name, natSize, maxAlign};
@@ -538,9 +564,7 @@ public:
     std::string transpile(ASTContext& ctx, Types& types, const FunctionDecl* fd,
                           const Expr* callSite) {
         const FunctionDecl* def = fd->getDefinition();
-        SourceManager& sm = ctx.getSourceManager();
-        if (!def || !def->hasBody() ||
-            !sm.isInMainFile(sm.getExpansionLoc(def->getLocation())))
+        if (!def || !def->hasBody() || !isUserFile(ctx, def->getLocation()))
             return "";
         if (auto it = done.find(def); it != done.end()) return it->second;
         std::string name = def->getNameAsString();
@@ -575,6 +599,7 @@ public:
         inProgress.erase(def);
         done[def] = name;
         texts.push_back(text);  // after the body: callees emitted first
+        trackContrib(ctx, def->getLocation());
         return name;
     }
 };
@@ -1252,6 +1277,8 @@ void emitOutputs(Scan& scan) {
     writeIfChanged(g_opts.outMetal, metal);
 
     std::string mani = "sisome-reload-v1\n";
+    for (const std::string& f : g_contrib)
+        mani += "watch " + f + "\n";  // hot reload also polls these headers
     for (const Stage& k : scan.kernels) mani += manifestStageLines("kernel", k);
     for (const PipelineInfo& p : scan.pipelines) {
         mani += "pipeline\n";
@@ -1306,6 +1333,29 @@ void emitOutputs(Scan& scan) {
 // ---------------------------------------------------------------------------
 // Frontend plumbing
 // ---------------------------------------------------------------------------
+
+// Make-style depfile: every non-system file the parse opened, so builds
+// re-run the scanner when any user header changes.
+void emitDepfile(ASTContext& ctx) {
+    SourceManager& sm = ctx.getSourceManager();
+    std::string dep = g_opts.outHeader + ":";
+    for (auto it = sm.fileinfo_begin(); it != sm.fileinfo_end(); ++it) {
+        llvm::StringRef name = it->first.getName();
+        std::string n = name.str();
+        if (n.empty()) continue;
+        bool system = n.find("/usr/include/") != std::string::npos ||
+                      n.find(".sdk/") != std::string::npos ||
+                      n.find("/c++/v1/") != std::string::npos ||
+                      n.find("/lib/clang/") != std::string::npos ||
+                      n.find("/Toolchains/") != std::string::npos;
+        if (system) continue;
+        llvm::SmallString<256> abs(n);
+        llvm::sys::fs::make_absolute(abs);
+        dep += " \\\n  " + std::string(abs);
+    }
+    dep += "\n";
+    writeIfChanged(g_opts.outDepfile, dep);
+}
 
 struct CallSites : RecursiveASTVisitor<CallSites> {
     ASTContext& ctx;
@@ -1378,11 +1428,12 @@ public:
                         "each dev.kernel/pipeline(...) call on its own lines"};
 
             emitOutputs(scan);
+            if (!g_opts.outDepfile.empty()) emitDepfile(ctx);
             llvm::outs() << "sisome-scan: " << scan.sourceBase << ": "
                          << scan.kernels.size() << " kernel(s), "
                          << scan.pipelines.size() << " pipeline(s)\n";
         } catch (const ScanError& e) {
-            std::string base = baseName(g_opts.source);
+            std::string base = e.file.empty() ? baseName(g_opts.source) : e.file;
             if (e.line)
                 llvm::errs() << base << ":" << e.line << ": " << e.msg << "\n";
             else
@@ -1401,7 +1452,10 @@ public:
 };
 
 std::string shellQuote(const std::string& s) {
-    if (!s.empty() && s.find_first_of(" \t\n'\"\\$`") == std::string::npos) return s;
+    // Allowlist, not blocklist: () <> ; & etc. are all shell-special too.
+    static const char* kSafe =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+=/.,:@";
+    if (!s.empty() && s.find_first_not_of(kSafe) == std::string::npos) return s;
     std::string out = "'";
     for (char c : s) {
         if (c == '\'') out += "'\\''";
@@ -1441,6 +1495,7 @@ int main(int argc, const char** argv) {
         else if (pre[i] == "--out-header") g_opts.outHeader = next();
         else if (pre[i] == "--out-metal") g_opts.outMetal = next();
         else if (pre[i] == "--out-reload") g_opts.outReload = next();
+        else if (pre[i] == "--out-depfile") g_opts.outDepfile = next();
         else if (g_opts.source.empty()) g_opts.source = pre[i];
     }
     if (g_opts.source.empty() || g_opts.outHeader.empty() || g_opts.outMetal.empty()) {

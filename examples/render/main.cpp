@@ -2,25 +2,11 @@
 // GPU-rendered into a buffer, cross-checked on the CPU, printed as ASCII.
 #include <sisome.hpp>
 
+#include "scene.hpp"  // GPU-callable helpers from a header, not this file
+
 #include <cmath>
 #include <cstdio>
 #include <vector>
-
-// Plain functions, callable from GPU kernels and host code alike. The scanner
-// transpiles them transitively — no annotations needed.
-float scene(sm::float3 p) {
-    float ball = sm::length(p - sm::float3{0.0f, 0.35f, 0.0f}) - 0.85f;
-    float ground = p.y + 0.5f;
-    return sm::min(ball, ground);
-}
-
-sm::float3 scene_normal(sm::float3 p) {
-    float e = 5e-4f;
-    return sm::normalize(sm::float3{
-        scene(p + sm::float3{e, 0.0f, 0.0f}) - scene(p - sm::float3{e, 0.0f, 0.0f}),
-        scene(p + sm::float3{0.0f, e, 0.0f}) - scene(p - sm::float3{0.0f, e, 0.0f}),
-        scene(p + sm::float3{0.0f, 0.0f, e}) - scene(p - sm::float3{0.0f, 0.0f, e})});
-}
 
 int main() {
     sm::device dev;
