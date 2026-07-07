@@ -1,5 +1,11 @@
 # SiSoMe — Single-Source Metal
 
+![A 16,384-body galaxy — physics, rendering, and bloom in one C++ file](docs/galaxy.png)
+
+*16,384 stars under mutual gravity: threadgroup-tiled physics, instanced
+sprites, HDR bloom — [one C++ file](examples/galaxy/main.cpp) that verifies
+its own physics bit-for-bit against the CPU at startup.*
+
 GPU compute in one C++ file. Kernels are lambdas; captured variables become
 GPU bindings automatically:
 
