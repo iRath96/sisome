@@ -319,6 +319,12 @@ const char* GEOM_PREAMBLE =
     "inline float sm_distance(float3 a, float3 b) { return sm_length(a - b); }\n"
     "inline float sm_distance(float4 a, float4 b) { return sm_length(a - b); }\n"
     "inline float3 sm_cross(float3 a, float3 b) { return a.yzx * b.zxy - a.zxy * b.yzx; }\n"
+    "inline float2 sm_mul(float2x2 m, float2 v) { return m[0] * v.x + m[1] * v.y; }\n"
+    "inline float3 sm_mul(float3x3 m, float3 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z; }\n"
+    "inline float4 sm_mul(float4x4 m, float4 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3] * v.w; }\n"
+    "inline float2x2 sm_mul(float2x2 a, float2x2 b) { return float2x2(sm_mul(a, b[0]), sm_mul(a, b[1])); }\n"
+    "inline float3x3 sm_mul(float3x3 a, float3x3 b) { return float3x3(sm_mul(a, b[0]), sm_mul(a, b[1]), sm_mul(a, b[2])); }\n"
+    "inline float4x4 sm_mul(float4x4 a, float4x4 b) { return float4x4(sm_mul(a, b[0]), sm_mul(a, b[1]), sm_mul(a, b[2]), sm_mul(a, b[3])); }\n"
     "template <typename T>\n"
     "inline T sm_mix(T a, T b, float t) { return a + (b - a) * t; }\n";
 
@@ -467,6 +473,11 @@ struct Transpiler {
             e->getNumArgs() == 2) {
             std::string lt = types.canon(e->getArg(0)->getType());
             std::string rt = types.canon(e->getArg(1)->getType());
+            // matrix multiplies route through the deterministic sm_mul mirror
+            if (op == OO_Star && isMatrixName(lt) && TYPES.count(rt)) {
+                types.geomUsed = true;
+                return "sm_mul(" + expr(e->getArg(0)) + ", " + expr(e->getArg(1)) + ")";
+            }
             if (TYPES.count(lt) && TYPES.count(rt)) {
                 const char* sym = op == OO_Star ? "*" : op == OO_Plus ? "+"
                                   : op == OO_Minus ? "-" : "/";

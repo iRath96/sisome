@@ -631,6 +631,12 @@ inline float sm_distance(float2 a, float2 b) { return sm_length(a - b); }
 inline float sm_distance(float3 a, float3 b) { return sm_length(a - b); }
 inline float sm_distance(float4 a, float4 b) { return sm_length(a - b); }
 inline float3 sm_cross(float3 a, float3 b) { return a.yzx * b.zxy - a.zxy * b.yzx; }
+inline float2 sm_mul(float2x2 m, float2 v) { return m[0] * v.x + m[1] * v.y; }
+inline float3 sm_mul(float3x3 m, float3 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z; }
+inline float4 sm_mul(float4x4 m, float4 v) { return m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3] * v.w; }
+inline float2x2 sm_mul(float2x2 a, float2x2 b) { return float2x2(sm_mul(a, b[0]), sm_mul(a, b[1])); }
+inline float3x3 sm_mul(float3x3 a, float3x3 b) { return float3x3(sm_mul(a, b[0]), sm_mul(a, b[1]), sm_mul(a, b[2])); }
+inline float4x4 sm_mul(float4x4 a, float4x4 b) { return float4x4(sm_mul(a, b[0]), sm_mul(a, b[1]), sm_mul(a, b[2]), sm_mul(a, b[3])); }
 template <typename T>
 inline T sm_mix(T a, T b, float t) { return a + (b - a) * t; }
 """
@@ -761,11 +767,16 @@ class Transpiler:
                 return f"{self.expr(kids[1])}[{self.expr(kids[2])}]"
         if name == "operator=" and len(kids) == 3:  # POD copy-assignment
             return f"({self.expr(kids[1])} = {self.expr(kids[2])})"
-        # sm:: matrix/vector operators exist as MSL builtins — emit verbatim
+        # sm:: matrix/vector operators exist as MSL builtins — emit verbatim,
+        # EXCEPT matrix multiplies: the builtin's summation order is
+        # unspecified, so those route through the deterministic sm_mul mirror.
         if name and name.startswith("operator") and len(kids) == 3:
             op = name[len("operator"):]
             lt = TS.canon(kids[1].get("type", {}).get("qualType", ""))
             rt = TS.canon(kids[2].get("type", {}).get("qualType", ""))
+            if op == "*" and lt in MATRIX_TYPES and rt in TYPES:
+                TS.geom_used = True
+                return f"sm_mul({self.expr(kids[1])}, {self.expr(kids[2])})"
             if op in ("*", "+", "-", "/") and lt in TYPES and rt in TYPES:
                 return f"({self.expr(kids[1])} {op} {self.expr(kids[2])})"
         raise ScanError(f"unsupported operator call '{name}' in GPU kernel", n)

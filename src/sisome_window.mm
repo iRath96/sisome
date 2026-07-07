@@ -82,6 +82,12 @@ bool window::frame() {
     }
 }
 
+void window::set_title(const char* title) {
+    @autoreleasepool {
+        impl_->win.title = [NSString stringWithUTF8String:title];
+    }
+}
+
 float2 window::mouse() const { return impl_->mouse; }
 
 bool window::mouse_down() const {

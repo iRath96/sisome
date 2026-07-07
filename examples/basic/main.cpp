@@ -70,5 +70,33 @@ int main() {
                 bad ? "FAIL" : "ok", bad, N);
     total_bad += bad;
 
+    // ---- kernel 3: matrix transform, bit-exact CPU vs GPU -------------------
+    const std::size_t M = 4096;
+    float ang = 0.7f;
+    sm::float3x3 rot = {sm::float3{std::cos(ang), 0.0f, -std::sin(ang)},
+                        sm::float3{0.0f, 1.0f, 0.0f},
+                        sm::float3{std::sin(ang), 0.0f, std::cos(ang)}};
+    std::vector<sm::float3> pts0(M);
+    for (std::size_t i = 0; i < M; ++i)
+        pts0[i] = sm::float3{float(i % 17) - 8.0f, float(i % 5) - 2.0f,
+                             float(i % 29) - 14.0f};
+    sm::buffer<sm::float3> pts = dev.upload(pts0);
+
+    auto spin = dev.kernel([=](sm::uint i) {
+        pts[i] = rot * pts[i];
+    });
+    dev.dispatch(spin, M);
+    std::vector<sm::float3> mg = dev.read(pts);
+    for (std::size_t i = 0; i < M; ++i) pts[i] = pts0[i];  // rewind
+    dev.dispatch_cpu(spin, M);
+    std::vector<sm::float3> mc = dev.read(pts);
+
+    bad = 0;
+    for (std::size_t i = 0; i < M; ++i)
+        if (mg[i].x != mc[i].x || mg[i].y != mc[i].y || mg[i].z != mc[i].z) ++bad;
+    std::printf("matrix: %s (%zu of %zu points differ bitwise between GPU and CPU)\n",
+                bad ? "FAIL" : "ok", bad, M);
+    total_bad += bad;
+
     return total_bad ? 1 : 0;
 }

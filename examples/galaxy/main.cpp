@@ -121,11 +121,38 @@ int main() {
 
     const sm::uint W = 1024, H = 640;
     sm::window win(W, H, "sisome galaxy — drag to attract, r to reset");
-    sm::texture2d target = dev.alloc_texture(W, H);
+    sm::texture2d scene = dev.alloc_texture(W, H);   // HDR render target
+    sm::uint bw = W / 4, bh = H / 4;                 // bloom chain, quarter res
+    sm::texture2d bloomA = dev.alloc_texture(bw, bh);
+    sm::texture2d bloomB = dev.alloc_texture(bw, bh);
+    sm::texture2d frame = dev.alloc_texture(W, H);   // tonemapped, presented
+    sm::sampler lin{sm::filter::linear, sm::address::clamp_to_edge};
+    sm::uint w = W, h = H;
+
+    // Separable gaussian blur: ONE call site, run twice per frame with the
+    // direction swapped through the captures (same factory idiom as the physics).
+    auto make_blur = [&](sm::texture2d src, sm::texture2d dst, sm::float2 dir) {
+        return dev.kernel([=](sm::uint i) {
+            sm::uint x = i % bw;
+            sm::uint y = i / bw;
+            sm::float2 texel = dir / sm::float2{float(bw), float(bh)};
+            sm::float2 uv = (sm::float2{float(x), float(y)} + 0.5f) /
+                            sm::float2{float(bw), float(bh)};
+            sm::float4 c0 = src.sample(lin, uv);
+            sm::float4 c1 = src.sample(lin, uv + texel * 1.3846154f);
+            sm::float4 c2 = src.sample(lin, uv - texel * 1.3846154f);
+            sm::float4 c3 = src.sample(lin, uv + texel * 3.2307692f);
+            sm::float4 c4 = src.sample(lin, uv - texel * 3.2307692f);
+            sm::float3 acc = c0.xyz * 0.227027f + (c1.xyz + c2.xyz) * 0.3162162f +
+                             (c3.xyz + c4.xyz) * 0.0702703f;
+            dst.write(sm::float4{acc.x, acc.y, acc.z, 1.0f}, sm::uint2{x, y});
+        });
+    };
 
     const char* limit_env = std::getenv("SISOME_FRAMES");
     int frames_left = limit_env ? std::atoi(limit_env) : -1;
     auto t0 = std::chrono::steady_clock::now();
+    double last_gpu_ms = 0.0;
     int frames = 0;
     float time = 0.0f;
     bool flip = false;
@@ -174,9 +201,37 @@ int main() {
                 a = a * a * 0.8f;
                 return sm::float4{in.tint.x * a, in.tint.y * a, in.tint.z * a, 1.0f};
             });
-        dev.draw_instanced(sprites, target, 3, N,
-                           sm::float4{0.010f, 0.012f, 0.022f, 1.0f}, sm::blend::additive);
-        win.present(dev, target);
+        dev.draw_instanced(sprites, scene, 3, N,
+                           sm::float4{0.004f, 0.005f, 0.010f, 1.0f}, sm::blend::additive);
+
+        // --- bloom: bright-pass downsample, blur X, blur Y, composite -------
+        auto bright = dev.kernel([=](sm::uint i) {
+            sm::uint x = i % bw;
+            sm::uint y = i / bw;
+            sm::float2 uv = (sm::float2{float(x), float(y)} + 0.5f) /
+                            sm::float2{float(bw), float(bh)};
+            sm::float4 c = scene.sample(lin, uv);
+            sm::float3 v = sm::float3{c.x, c.y, c.z} - 0.30f;
+            v = sm::max(v, sm::float3{0.0f, 0.0f, 0.0f});
+            bloomA.write(sm::float4{v.x, v.y, v.z, 1.0f}, sm::uint2{x, y});
+        });
+        dev.dispatch(bright, std::size_t(bw) * bh);
+        dev.dispatch(make_blur(bloomA, bloomB, sm::float2{1.0f, 0.0f}), std::size_t(bw) * bh);
+        dev.dispatch(make_blur(bloomB, bloomA, sm::float2{0.0f, 1.0f}), std::size_t(bw) * bh);
+
+        auto composite = dev.kernel([=](sm::uint i) {
+            sm::uint x = i % w;
+            sm::uint y = i / w;
+            sm::float4 base = scene.read(sm::uint2{x, y});
+            sm::float2 uv = (sm::float2{float(x), float(y)} + 0.5f) /
+                            sm::float2{float(w), float(h)};
+            sm::float4 glow = bloomA.sample(lin, uv);
+            sm::float3 c = base.xyz + glow.xyz * 1.35f;
+            c = c / (0.75f + c);  // soft tonemap into display range
+            frame.write(sm::float4{c.x, c.y, c.z, 1.0f}, sm::uint2{x, y});
+        });
+        dev.dispatch(composite, std::size_t(w) * h);
+        win.present(dev, frame);
 
         if (win.key('r')) {
             for (sm::uint i = 0; i < N; ++i) {
@@ -191,22 +246,28 @@ int main() {
         if (++frames % 120 == 0) {
             double s = std::chrono::duration<double>(
                            std::chrono::steady_clock::now() - t0).count();
-            std::printf("galaxy: %u bodies, %.1f fps — drag to attract, edit the "
-                        "force law and save\n", N, frames / s);
+            double gpu_ms = dev.gpu_time_ms();
+            char hud[160];
+            std::snprintf(hud, sizeof hud,
+                          "sisome galaxy — %u bodies | %.0f fps | GPU %.2f ms/frame "
+                          "| drag to attract, r to reset", N, frames / s,
+                          (gpu_ms - last_gpu_ms) / 120.0);
+            win.set_title(hud);
+            last_gpu_ms = gpu_ms;
+            std::printf("galaxy: %u bodies, %.1f fps, GPU %.2f ms/frame\n", N,
+                        frames / s, (gpu_ms > 0 ? gpu_ms : 0) / frames);
         }
         if (frames_left > 0 && --frames_left == 0) break;
     }
 
     // Verification / screenshot hooks for automated runs.
-    std::vector<sm::float4> img = dev.read_texture(target);
+    std::vector<sm::float4> img = dev.read_texture(frame);
     if (const char* dump = std::getenv("SISOME_DUMP")) {
         std::FILE* f = std::fopen(dump, "wb");
         std::fprintf(f, "P6\n%u %u\n255\n", W, H);
         for (const sm::float4& c : img)
-            for (float ch : {c.x, c.y, c.z}) {
-                float tone = std::sqrt(ch / (1.0f + ch));  // additive HDR -> display
-                std::fputc(int(sm::clamp(tone, 0.0f, 1.0f) * 255.0f), f);
-            }
+            for (float ch : {c.x, c.y, c.z})  // frame is already tonemapped
+                std::fputc(int(sm::clamp(std::sqrt(ch), 0.0f, 1.0f) * 255.0f), f);
         std::fclose(f);
         std::printf("galaxy: wrote %s\n", dump);
     }

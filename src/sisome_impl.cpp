@@ -15,6 +15,7 @@
 #include <map>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -217,6 +218,11 @@ struct device::Impl {
     MTL::DepthStencilState* depth_state = nullptr;
     MTL::DepthStencilState* depth_state_nowrite = nullptr;  // for blended draws
     MTL::Texture* depth_for(uint w, uint h);
+
+    // GPU-time accumulator (ns). shared_ptr: completion handlers may still
+    // run while the device is being destroyed, so they keep the counter alive.
+    std::shared_ptr<std::atomic<std::uint64_t>> gpu_ns =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
 
     std::unordered_map<const detail::KernelDesc*, ShadowKernel> shadow;
     std::unordered_map<const detail::PipelineDesc*, ShadowPipeline> shadow_pipes;
@@ -573,6 +579,20 @@ void* device::sampler_state_raw(unsigned filt, unsigned addr) {
     return s;
 }
 
+namespace {
+void track_gpu_time(const std::shared_ptr<std::atomic<std::uint64_t>>& ns,
+                    MTL::CommandBuffer* cb) {
+    cb->addCompletedHandler([ns](MTL::CommandBuffer* done) {
+        double s = done->GPUEndTime() - done->GPUStartTime();
+        if (s > 0.0) ns->fetch_add(std::uint64_t(s * 1e9), std::memory_order_relaxed);
+    });
+}
+}  // namespace
+
+double device::gpu_time_ms() const {
+    return double(impl_->gpu_ns->load(std::memory_order_relaxed)) / 1e6;
+}
+
 void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std::size_t n) {
     if (n == 0) return;
     Pool pool;
@@ -666,6 +686,7 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
     }
     enc->endEncoding();
 
+    track_gpu_time(impl_->gpu_ns, cb);
     if (impl_->last) impl_->last->release();
     cb->retain();
     impl_->last = cb;
@@ -830,6 +851,7 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
     target->gpu_dirty = true;
     target->host_dirty = false;  // the pass clears and overwrites the target
 
+    track_gpu_time(impl_->gpu_ns, cb);
     if (impl_->last) impl_->last->release();
     cb->retain();
     impl_->last = cb;
@@ -893,6 +915,7 @@ void device::present_raw(detail::TexRec* src, void* drawable_texture, void* draw
     enc->endEncoding();
     cb->presentDrawable(static_cast<MTL::Drawable*>(drawable));
 
+    track_gpu_time(impl_->gpu_ns, cb);
     if (impl_->last) impl_->last->release();
     cb->retain();
     impl_->last = cb;

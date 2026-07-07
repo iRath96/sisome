@@ -150,11 +150,12 @@ vectors are built on. That buys, with zero wrapper code:
 header; inside kernels the transpiler emits **deterministic MSL mirrors** of
 that exact arithmetic rather than calling Metal's builtins — builtin
 `dot`/`length` summation order is unspecified, and the galaxy demo's startup
-self-test caught it drifting from the host by 1 ULP. With the mirrors plus
+self-test caught it drifting from the host by 1 ULP. Matrix multiplies route through
+`sm_mul` mirrors for the same reason. With the mirrors plus
 `-fno-fast-math -ffp-contract=off` on both sides, "the same closure computes
 the same bits" holds literally: the particles sim, the tree reduction, the
-16k-body galaxy step, and even the entire raymarched image are bit-exact
-between CPU and GPU.
+16k-body galaxy step, matrix transforms, and even the entire raymarched
+image are bit-exact between CPU and GPU.
 
 User POD structs work in captures and as buffer elements: the scanner finds
 the `CXXRecordDecl` in the same TU, checks clang's own `isPOD` verdict (which
@@ -332,8 +333,11 @@ output of the same closure.
     ✅ working
 12. ~~**Instanced rendering**: two-param vertex lambdas + `draw_instanced`;
     galaxy sprites refitted.~~ ✅ working
-13. **Still open from the galaxy backlog**: GPU frame timing, HDR bloom
-    post pass, deterministic matrix ops (matrix math still uses MSL
-    builtins — fine for rendering, would drift in a bit-exact compute test).
+13. ~~**Polish round**: deterministic matrix multiplies (sm_mul mirrors —
+    the last determinism gap; examples/basic now checks a matrix kernel
+    bitwise), `dev.gpu_time_ms()` fed by command-buffer completion handlers
+    + `window::set_title()` for real HUDs, and an HDR bloom chain in the
+    galaxy (bright-pass, separable blur through one factory call site,
+    tonemapped composite).~~ ✅ working
 14. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
     diagnostics, multi-TU.

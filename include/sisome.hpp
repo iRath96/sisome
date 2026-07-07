@@ -553,6 +553,11 @@ public:
 
     void wait();
 
+    // Total GPU execution time of completed command buffers, in milliseconds.
+    // Monotonic — diff across frames for a per-frame HUD. Fed by completion
+    // handlers, so it lags in-flight work by a frame.
+    double gpu_time_ms() const;
+
     // Hot reload: call once per frame/iteration. If the source file changed,
     // re-runs the scanner; if the generated shaders changed, recompiles them
     // in-process and swaps compatible kernels. Body edits reload live;
@@ -597,6 +602,7 @@ public:
 
     bool frame();
     void present(device& dev, texture2d tex);
+    void set_title(const char* title);
 
     // Input, sampled during frame(): mouse position normalized to [0,1]²
     // (top-left origin, matching texture coordinates), left button state,
