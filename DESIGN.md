@@ -32,6 +32,7 @@ exactly what a GPU dispatch needs:
 | Captured thing                          | Becomes                              |
 |-----------------------------------------|--------------------------------------|
 | `sm::buffer<T>`                         | `device T*` at a `[[buffer(n)]]` slot |
+| `sm::buffer<atomic<uint>>`              | `device atomic_uint*` (integer-only, order-independent → still bit-exact) |
 | `sm::texture2d`                         | `[[texture(n)]]`, access inferred from use |
 | `sm::sampler`                           | cached `MTLSamplerState` at `[[sampler(n)]]` |
 | scalars, `sm::float2/3/4`, `sm::floatNxM` | field in one aligned constants blob |
@@ -284,6 +285,10 @@ output of the same closure.
   through the lazy sync but concurrent mixed writes are undefined.
 * Helper functions take value parameters only (no buffers/textures/references),
   must live in the scanned file, and cannot recurse.
+* Resource lifetime: the device owns all buffers/textures until destruction;
+  `dev.free(handle)` releases GPU memory early. Handles are plain values —
+  using one after free() throws a pointed error at dispatch, and host-side
+  access faults on null rather than reading stale memory.
 * GPU-shared structs must be POD, defined in the same source file, uniquely
   named, and use natural layout (no `#pragma pack` / `alignas`) — the
   runtime's closure-size check catches most violations loudly.
@@ -321,11 +326,14 @@ output of the same closure.
     with a kernel-factory idiom and a bit-exact CPU/GPU startup self-test.
     Drove three additions — window input (mouse/keys), blend modes with
     no-depth-write, and the deterministic geometry mirrors.~~ ✅ working
-11. **Uncovered by the galaxy demo, not yet built**: instanced/point
-    rendering (sprites currently spend 3 vertices per particle), atomics
-    (would unlock spatial binning and histograms), GPU frame timing for a
-    real HUD, HDR bloom as a post pass, deterministic matrix ops (matrix
-    math still uses MSL builtins — fine for rendering, would drift in a
-    bit-exact compute test).
-12. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
+11. ~~**Atomics**: integer-only `sm::atomic<uint/int>` in buffers and
+    `sm::shared` arrays, preserving bit-exactness by commutativity;
+    histogram demo agrees exactly across GPU / CPU emulation / sequential.~~
+    ✅ working
+12. ~~**Instanced rendering**: two-param vertex lambdas + `draw_instanced`;
+    galaxy sprites refitted.~~ ✅ working
+13. **Still open from the galaxy backlog**: GPU frame timing, HDR bloom
+    post pass, deterministic matrix ops (matrix math still uses MSL
+    builtins — fine for rendering, would drift in a bit-exact compute test).
+14. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
     diagnostics, multi-TU.

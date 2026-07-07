@@ -45,7 +45,8 @@ The showcase is [examples/galaxy](examples/galaxy/main.cpp): an interactive
 interactions/frame at ~120 fps), additive-blended star sprites, a mouse-drag
 attractor, and a hot-reloadable force law — that **self-tests its own physics
 at startup** by running the identical closure on the CPU and demanding
-bit-exact agreement with the GPU.
+bit-exact agreement with the GPU. Its stars render as instanced quads via
+`dev.draw_instanced`.
 
 ## Build & run
 
@@ -76,7 +77,8 @@ sisome_add_executable(mytool main.cpp)
 One source file per executable (it's the project name). Kernels may use
 scalars, `sm::float2/3/4` vectors (with swizzles — they're clang
 `ext_vector_type`s, the same machinery MSL vectors use), `sm::floatNxM`
-matrices, user POD structs, `sm::buffer<T>`, `sm::texture2d` + `sm::sampler`
+matrices, user POD structs, `sm::buffer<T>`, integer `sm::atomic` elements (deterministic by
+commutativity — see examples/histogram), `sm::texture2d` + `sm::sampler`
 (with CPU-side bilinear emulation and lazy CPU⇄GPU coherence), arithmetic,
 `if`/`for`/`while`, `<cmath>`-style math, the
 `sm::dot/cross/length/normalize/...` geometry library, and plain helper

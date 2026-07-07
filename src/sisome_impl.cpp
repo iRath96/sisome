@@ -308,6 +308,26 @@ texture2d device::upload_texture(const std::vector<float4>& texels, uint width, 
     return t;
 }
 
+void device::free_buf(detail::BufRec* rec) {
+    if (!rec || !rec->mtl) return;
+    wait();  // in-flight work may still reference it
+    static_cast<MTL::Buffer*>(rec->mtl)->release();
+    rec->mtl = nullptr;
+    rec->contents = nullptr;
+    rec->count = rec->bytes = 0;
+}
+
+void device::free(texture2d t) {
+    detail::TexRec* rec = t.rec_;
+    if (!rec || !rec->mtl) return;
+    wait();
+    static_cast<MTL::Texture*>(rec->mtl)->release();
+    rec->mtl = nullptr;
+    rec->host = nullptr;  // the small CPU mirror stays owned until device teardown
+    rec->width = rec->height = 0;
+    rec->gpu_dirty = rec->host_dirty = false;
+}
+
 std::vector<float4> device::read_texture(texture2d t) {
     if (t.rec_->gpu_dirty) detail::tex_sync_from_gpu(t.rec_);
     return {t.rec_->host, t.rec_->host + std::size_t(t.rec_->width) * t.rec_->height};
@@ -605,6 +625,9 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
         if (cap.kind == detail::CaptureKind::Buffer) {
             detail::BufRec* rec;
             std::memcpy(&rec, base + cap.closure_off, sizeof rec);
+            if (!rec->mtl)
+                throw std::runtime_error(std::string("sisome: buffer '") + cap.name +
+                                         "' used after device.free()");
             enc->setBuffer(static_cast<MTL::Buffer*>(rec->mtl), 0, cap.slot);
         } else if (cap.kind == detail::CaptureKind::Texture) {
             detail::TexRec* rec;
@@ -755,6 +778,9 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
             if (cap.kind == detail::CaptureKind::Buffer) {
                 detail::BufRec* rec;
                 std::memcpy(&rec, base + cap.closure_off, sizeof rec);
+                if (!rec->mtl)
+                    throw std::runtime_error(std::string("sisome: buffer '") + cap.name +
+                                             "' used after device.free()");
                 auto* buf = static_cast<MTL::Buffer*>(rec->mtl);
                 vstage ? enc->setVertexBuffer(buf, 0, cap.slot)
                        : enc->setFragmentBuffer(buf, 0, cap.slot);

@@ -443,6 +443,15 @@ public:
     texture2d upload_texture(const std::vector<float4>& texels, uint width, uint height);
     std::vector<float4> read_texture(texture2d t);
 
+    // Releases the GPU memory behind a handle early (everything is otherwise
+    // freed when the device is destroyed). Handles are plain values: after
+    // free(), surviving copies fault loudly instead of reading stale memory.
+    template <class T>
+    void free(buffer<T> b) {
+        free_buf(b.rec_);
+    }
+    void free(texture2d t);
+
     // Turns a lambda into a launchable kernel. The scanner already compiled
     // the body to MSL at build time; this only looks up the metadata for this
     // call site and checks that the closure layout matches what was computed.
@@ -556,6 +565,7 @@ public:
 private:
     friend class window;
     bool apply_reload(const detail::ReloadInfo* info);
+    void free_buf(detail::BufRec* rec);
     detail::BufRec* alloc_bytes(std::size_t count, std::size_t elem_size);
     void dispatch_raw(const detail::KernelDesc* d, const void* closure, std::size_t n);
     void draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
