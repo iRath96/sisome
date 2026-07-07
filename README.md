@@ -94,9 +94,12 @@ matrices, user POD structs, `sm::buffer<T>`, integer `sm::atomic` elements (dete
 commutativity — see examples/histogram), `sm::texture2d` + `sm::sampler`
 (with CPU-side bilinear emulation and lazy CPU⇄GPU coherence), arithmetic,
 `if`/`for`/`while`, `<cmath>`-style math, the
-`sm::dot/cross/length/normalize/...` geometry library, and plain helper
+`sm::dot/cross/length/normalize/...` geometry library, plain helper
 functions from the same file or your own headers (transpiled transitively,
-no annotations — header edits hot-reload too);
+no annotations — header edits hot-reload too), and `sm::accel` ray tracing
+(`scene.intersect(ray)` in any kernel; a CPU BVH keeps `dispatch_cpu`
+working — see [examples/pathtrace](examples/pathtrace/main.cpp), a
+progressive Cornell-box path tracer with hot-reloadable materials);
 the scanner rejects anything else with a pointed error message. See
 [examples/particles](examples/particles/main.cpp),
 [examples/render](examples/render/main.cpp) — a GPU raymarcher printed as

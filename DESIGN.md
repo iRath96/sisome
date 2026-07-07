@@ -34,6 +34,7 @@ exactly what a GPU dispatch needs:
 | `sm::buffer<T>`                         | `device T*` at a `[[buffer(n)]]` slot |
 | `sm::buffer<atomic<uint>>`              | `device atomic_uint*` (integer-only, order-independent → still bit-exact) |
 | `sm::texture2d`                         | `[[texture(n)]]`, access inferred from use |
+| `sm::accel`                             | acceleration structure in the buffer table |
 | `sm::sampler`                           | cached `MTLSamplerState` at `[[sampler(n)]]` |
 | scalars, `sm::float2/3/4`, `sm::floatNxM` | field in one aligned constants blob |
 | user POD structs                        | constants blob field + MSL struct def |
@@ -198,7 +199,26 @@ nearest/bilinear with clamp/repeat addressing to match Metal's sampling
 math — exact except for the GPU's ~8-bit subtexel weight quantization; the
 texture example's max CPU/GPU deviation is 1/512, exactly that envelope.
 
-### 7. Rendering: pipelines are lambda pairs
+### 7. Ray tracing: hardware intersection from ordinary kernels
+
+Metal's ray tracing needs no special pipeline — an acceleration structure
+binds like a buffer and `intersector::intersect()` is a plain function call —
+so it slots into the kernel model as one resource type plus one member call:
+`dev.build_accel(verts, indices)` returns an `sm::accel`, captured like
+anything else, and kernels call `scene.intersect(ray)` to get an `sm::hit`
+(distance, barycentrics, primitive id). The scanner emits an
+`sm_intersect` bridge over `metal::raytracing` when used.
+
+`build_accel` also builds a CPU BVH twin, so the same closure path-traces
+under `dispatch_cpu`. This is the **one deliberate exception** to the
+bit-exact guarantee: traversal order and watertight edge rules are the
+intersector's implementation details, so edge-grazing rays may disagree —
+verify with mismatch *rates*, not equality. In practice the path tracer's
+startup self-test (one identical frame, bit-identical RNG sequences, GPU vs
+CPU) currently reports 0 divergent pixels of 12,288 on the Cornell scene;
+the test budgets 2% anyway.
+
+### 8. Rendering: pipelines are lambda pairs
 
 `dev.pipeline(vertexLambda, fragmentLambda)` reuses the entire kernel
 machinery twice: each lambda gets its own capture table, constants blob, and
@@ -223,7 +243,7 @@ the drawable to the C++ runtime, which scale-blits the RGBA32Float target
 onto it with an internal compute kernel compiled from source at first use.
 Render offscreen, `win.present(dev, target)`, done.
 
-### 8. Hot reload: the GPU program text is fluid, the closure ABI is frozen
+### 9. Hot reload: the GPU program text is fluid, the closure ABI is frozen
 
 Two facts make it work: Metal compiles MSL source at runtime, and every
 dispatch/draw already resolves through a descriptor indirection. The scanner
@@ -247,7 +267,7 @@ The per-frame-lambda idiom makes the swap invisible: the next dispatch simply
 finds the new pipeline behind the same descriptor. `dispatch_cpu` keeps
 running the old machine code during a reload session — the one asymmetry.
 
-### 9. The free superpower: CPU execution
+### 10. The free superpower: CPU execution
 
 The lambda is ordinary C++ and `sm::buffer::operator[]` works on the host
 (unified memory, shared storage mode), so **the identical closure runs on the
@@ -293,6 +313,9 @@ output of the same closure.
 * Helper functions take value parameters only (no buffers/textures/references),
   must live in your own code (the scanned file or non-system headers), and
   cannot recurse.
+* Ray tracing: triangle primitives only, compute kernels only (no fragment
+  intersection), static geometry (rebuild the accel for dynamic scenes), and
+  intersect() is tolerance-rated rather than bit-exact across CPU/GPU.
 * Resource lifetime: the device owns all buffers/textures until destruction;
   `dev.free(handle)` releases GPU memory early. Handles are plain values —
   using one after free() throws a pointed error at dispatch, and host-side
@@ -346,5 +369,11 @@ output of the same closure.
     + `window::set_title()` for real HUDs, and an HDR bloom chain in the
     galaxy (bright-pass, separable blur through one factory call site,
     tonemapped composite).~~ ✅ working
-14. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
+14. ~~**Header helpers**: GPU functions/structs from user headers, with
+    depfile-driven rebuilds and hot-reload watch lines.~~ ✅ working
+15. ~~**Ray tracing**: `sm::accel`/`ray`/`hit`, `intersect()` in kernels,
+    CPU BVH twin, progressive Cornell-box path tracer with a
+    mismatch-rate self-test.~~ ✅ working (instances/refit and fragment-stage
+    intersection remain open)
+16. **QoL**: MRT, more pixel formats, disk pipeline cache, richer
     diagnostics, multi-TU.

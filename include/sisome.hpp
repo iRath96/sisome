@@ -155,6 +155,46 @@ enum class address : uint { clamp_to_edge = 0, repeat = 1 };
 // test but disable depth writes (blended fragments shouldn't occlude).
 enum class blend : unsigned { none = 0, additive = 1, alpha = 2 };
 
+// --- ray tracing --------------------------------------------------------------
+// A ray/hit pair for accel::intersect(). Plain PODs; the scanner emits MSL
+// mirrors (sm_ray/sm_hit) with identical layout.
+struct ray {
+    float3 origin;
+    float3 direction;
+    float min_t;
+    float max_t;
+};
+
+struct hit {
+    float distance;   // valid only when valid != 0
+    float2 bary;      // barycentrics of v1/v2 (v0 weight = 1 - x - y)
+    uint primitive;   // triangle index into the accel's index buffer
+    uint valid;       // 0 = miss
+};
+
+static_assert(sizeof(ray) == 48 && alignof(ray) == 16);
+static_assert(sizeof(hit) == 24 && alignof(hit) == 8);
+
+namespace detail {
+struct AccelRec;  // opaque: MTLAccelerationStructure + a CPU BVH
+hit accel_intersect(const AccelRec* rec, const ray& r);
+}  // namespace detail
+
+// Triangle acceleration structure (build with dev.build_accel). intersect()
+// runs on the GPU via Metal's intersector and on the CPU via a BVH built at
+// creation time. The two are geometrically identical but NOT bit-exact —
+// traversal order and watertight edge rules are implementation details — so
+// rays grazing triangle edges may disagree. This is the one deliberate
+// exception to the bit-exact CPU/GPU guarantee: verify with mismatch RATES,
+// not equality (see examples/pathtrace).
+struct accel {
+    detail::AccelRec* rec_ = nullptr;
+    hit intersect(ray r) const { return detail::accel_intersect(rec_, r); }
+};
+
+static_assert(sizeof(accel) == sizeof(void*) && std::is_trivially_copyable_v<accel>,
+              "sm::accel must stay a single pointer — the scanner assumes this layout");
+
 // --- atomics -----------------------------------------------------------------
 // Element type for sm::buffer / sm::shared: buffer<atomic<uint>> becomes
 // `device atomic_uint*` on the GPU; the host methods use real atomics, so the
@@ -218,7 +258,9 @@ void tg_barrier();
 void run_threadgroups(std::size_t threads, unsigned tg_size,
                       const std::function<void(uint, uint, uint)>& lane);
 
-enum class CaptureKind : unsigned { Buffer = 0, Scalar = 1, Texture = 2, Sampler = 3 };
+enum class CaptureKind : unsigned {
+    Buffer = 0, Scalar = 1, Texture = 2, Sampler = 3, Accel = 4
+};
 
 // One captured variable: where it lives inside the closure object, and where
 // it goes on the GPU side (a buffer/texture/sampler slot, or an offset in the
@@ -438,6 +480,10 @@ public:
         std::memcpy(v.data(), b.rec_->contents, b.size() * sizeof(T));
         return v;
     }
+
+    // Builds a triangle acceleration structure (and its CPU BVH twin) from
+    // vertex positions and uint triangle indices.
+    accel build_accel(buffer<float3> vertices, buffer<uint> indices);
 
     texture2d alloc_texture(uint width, uint height);  // zero-initialized
     texture2d upload_texture(const std::vector<float4>& texels, uint width, uint height);

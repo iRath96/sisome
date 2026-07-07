@@ -157,6 +157,131 @@ void run_threadgroups(std::size_t threads, unsigned tg_size,
     if (!err.empty()) throw std::runtime_error(err);
 }
 
+// --- CPU twin of the acceleration structure --------------------------------
+// A plain median-split BVH. Geometrically equivalent to Metal's intersector,
+// not bit-exact (documented in the header).
+struct AccelRec {
+    void* mtl = nullptr;  // MTL::AccelerationStructure*
+    struct Node {
+        sm::float3 bmin, bmax;
+        int left = -1, right = -1;
+        unsigned start = 0, count = 0;  // leaf triangle range when count > 0
+    };
+    std::vector<Node> nodes;
+    std::vector<unsigned> order;  // triangle ids, leaf-partitioned
+    std::vector<sm::float3> pos;
+    std::vector<unsigned> idx;
+};
+
+namespace {
+
+void tri_bounds(const AccelRec& a, unsigned t, sm::float3& lo, sm::float3& hi) {
+    sm::float3 v0 = a.pos[a.idx[3 * t]], v1 = a.pos[a.idx[3 * t + 1]],
+               v2 = a.pos[a.idx[3 * t + 2]];
+    lo = sm::min(sm::min(v0, v1), v2);
+    hi = sm::max(sm::max(v0, v1), v2);
+}
+
+int build_bvh_node(AccelRec& a, unsigned begin, unsigned end) {
+    AccelRec::Node n;
+    n.bmin = sm::float3{1e30f, 1e30f, 1e30f};
+    n.bmax = -n.bmin;
+    for (unsigned i = begin; i < end; ++i) {
+        sm::float3 lo, hi;
+        tri_bounds(a, a.order[i], lo, hi);
+        n.bmin = sm::min(n.bmin, lo);
+        n.bmax = sm::max(n.bmax, hi);
+    }
+    int id = int(a.nodes.size());
+    a.nodes.push_back(n);
+    if (end - begin <= 4) {
+        a.nodes[id].start = begin;
+        a.nodes[id].count = end - begin;
+        return id;
+    }
+    sm::float3 ext = n.bmax - n.bmin;
+    int axis = ext.y > ext.x ? (ext.z > ext.y ? 2 : 1) : (ext.z > ext.x ? 2 : 0);
+    unsigned mid = (begin + end) / 2;
+    std::nth_element(a.order.begin() + begin, a.order.begin() + mid,
+                     a.order.begin() + end, [&](unsigned ta, unsigned tb) {
+                         sm::float3 la, ha, lb, hb;
+                         tri_bounds(a, ta, la, ha);
+                         tri_bounds(a, tb, lb, hb);
+                         return (la + ha)[axis] < (lb + hb)[axis];
+                     });
+    int l = build_bvh_node(a, begin, mid);
+    int r = build_bvh_node(a, mid, end);
+    a.nodes[id].left = l;
+    a.nodes[id].right = r;
+    return id;
+}
+
+bool ray_box(const sm::ray& r, const sm::float3& inv_d, const sm::float3& bmin,
+             const sm::float3& bmax, float t_best) {
+    sm::float3 t0 = (bmin - r.origin) * inv_d;
+    sm::float3 t1 = (bmax - r.origin) * inv_d;
+    sm::float3 lo = sm::min(t0, t1), hi = sm::max(t0, t1);
+    float tn = std::max(std::max(lo.x, lo.y), std::max(lo.z, r.min_t));
+    float tf = std::min(std::min(hi.x, hi.y), std::min(hi.z, t_best));
+    return tn <= tf;
+}
+
+// Moller-Trumbore, no culling — matches the intersector's default behavior.
+bool ray_tri(const sm::ray& r, const sm::float3& v0, const sm::float3& v1,
+             const sm::float3& v2, float t_max, float& t, float& u, float& v) {
+    sm::float3 e1 = v1 - v0, e2 = v2 - v0;
+    sm::float3 pv = sm::cross(r.direction, e2);
+    float det = sm::dot(e1, pv);
+    if (det > -1e-12f && det < 1e-12f) return false;
+    float inv = 1.0f / det;
+    sm::float3 sv = r.origin - v0;
+    u = sm::dot(sv, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return false;
+    sm::float3 qv = sm::cross(sv, e1);
+    v = sm::dot(r.direction, qv) * inv;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    t = sm::dot(e2, qv) * inv;
+    return t >= r.min_t && t < t_max;
+}
+
+}  // namespace
+
+hit accel_intersect(const AccelRec* rec, const ray& r) {
+    hit h{};
+    h.valid = 0;
+    if (!rec || rec->nodes.empty()) return h;
+    float t_best = r.max_t;
+    sm::float3 inv_d = 1.0f / r.direction;  // inf on zero components is fine
+    int stack[64];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp) {
+        const AccelRec::Node& n = rec->nodes[stack[--sp]];
+        if (!ray_box(r, inv_d, n.bmin, n.bmax, t_best)) continue;
+        if (n.count) {
+            for (unsigned i = n.start; i < n.start + n.count; ++i) {
+                unsigned tri = rec->order[i];
+                float t, u, v;
+                if (ray_tri(r, rec->pos[rec->idx[3 * tri]],
+                            rec->pos[rec->idx[3 * tri + 1]],
+                            rec->pos[rec->idx[3 * tri + 2]], t_best, t, u, v)) {
+                    t_best = t;
+                    h.valid = 1;
+                    h.distance = t;
+                    h.bary = float2{u, v};
+                    h.primitive = tri;
+                }
+            }
+        } else {
+            if (sp + 2 <= 64) {
+                stack[sp++] = n.left;
+                stack[sp++] = n.right;
+            }
+        }
+    }
+    return h;
+}
+
 void tex_sync_from_gpu(TexRec* rec) {
     static_cast<sm::device*>(rec->owner)->wait();
     auto* t = static_cast<MTL::Texture*>(rec->mtl);
@@ -208,6 +333,7 @@ struct device::Impl {
     std::unordered_map<const detail::KernelDesc*, MTL::ComputePipelineState*> psos;
     std::vector<std::unique_ptr<detail::BufRec>> bufs;
     std::vector<std::unique_ptr<detail::TexRec>> texs;
+    std::vector<std::unique_ptr<detail::AccelRec>> accels;
     std::vector<std::unique_ptr<float4[]>> tex_mirrors;
     std::unordered_map<unsigned, MTL::SamplerState*> samplers;  // key: filter | addr<<8
 
@@ -278,6 +404,8 @@ device::~device() {
         if (rec->mtl) static_cast<MTL::Buffer*>(rec->mtl)->release();
     for (auto& rec : impl_->texs)
         if (rec->mtl) static_cast<MTL::Texture*>(rec->mtl)->release();
+    for (auto& rec : impl_->accels)
+        if (rec->mtl) static_cast<MTL::AccelerationStructure*>(rec->mtl)->release();
     if (impl_->lib) impl_->lib->release();
     if (impl_->queue) impl_->queue->release();
     if (impl_->dev) impl_->dev->release();
@@ -314,6 +442,55 @@ texture2d device::upload_texture(const std::vector<float4>& texels, uint width, 
     std::memcpy(t.rec_->host, texels.data(), texels.size() * sizeof(float4));
     t.rec_->host_dirty = true;  // uploaded to the GPU lazily at first use
     return t;
+}
+
+accel device::build_accel(buffer<float3> vertices, buffer<uint> indices) {
+    Pool pool;
+    if (!impl_->dev->supportsRaytracing())
+        throw std::runtime_error("sisome: this GPU does not support ray tracing");
+    if (indices.size() % 3 != 0)
+        throw std::runtime_error("sisome: build_accel needs triangle indices (3 per tri)");
+
+    auto rec = std::make_unique<detail::AccelRec>();
+    const auto* vp = static_cast<const float3*>(vertices.rec_->contents);
+    const auto* ip = static_cast<const uint*>(indices.rec_->contents);
+    rec->pos.assign(vp, vp + vertices.size());
+    rec->idx.assign(ip, ip + indices.size());
+    rec->order.resize(rec->idx.size() / 3);
+    for (unsigned i = 0; i < rec->order.size(); ++i) rec->order[i] = i;
+    if (!rec->order.empty()) detail::build_bvh_node(*rec, 0, unsigned(rec->order.size()));
+
+    auto* g = MTL::AccelerationStructureTriangleGeometryDescriptor::alloc()->init();
+    g->setVertexBuffer(static_cast<MTL::Buffer*>(vertices.rec_->mtl));
+    g->setVertexStride(sizeof(float3));
+    g->setVertexFormat(MTL::AttributeFormatFloat3);
+    g->setIndexBuffer(static_cast<MTL::Buffer*>(indices.rec_->mtl));
+    g->setIndexType(MTL::IndexTypeUInt32);
+    g->setTriangleCount(indices.size() / 3);
+    auto* d = MTL::PrimitiveAccelerationStructureDescriptor::alloc()->init();
+    const NS::Object* geoms[] = {g};
+    d->setGeometryDescriptors(NS::Array::array(geoms, 1));
+
+    MTL::AccelerationStructureSizes sizes = impl_->dev->accelerationStructureSizes(d);
+    MTL::AccelerationStructure* as =
+        impl_->dev->newAccelerationStructure(sizes.accelerationStructureSize);
+    MTL::Buffer* scratch = impl_->dev->newBuffer(sizes.buildScratchBufferSize,
+                                                 MTL::ResourceStorageModePrivate);
+    if (!as || !scratch)
+        throw std::runtime_error("sisome: acceleration structure allocation failed");
+    MTL::CommandBuffer* cb = impl_->queue->commandBuffer();
+    MTL::AccelerationStructureCommandEncoder* enc = cb->accelerationStructureCommandEncoder();
+    enc->buildAccelerationStructure(as, d, scratch, 0);
+    enc->endEncoding();
+    cb->commit();
+    cb->waitUntilCompleted();
+    scratch->release();
+    d->release();
+    g->release();
+
+    rec->mtl = as;
+    impl_->accels.push_back(std::move(rec));
+    return accel{impl_->accels.back().get()};
 }
 
 void device::free_buf(detail::BufRec* rec) {
@@ -692,6 +869,11 @@ void device::dispatch_raw(const detail::KernelDesc* d, const void* closure, std:
             std::memcpy(cfg, base + cap.closure_off, sizeof cfg);
             enc->setSamplerState(
                 static_cast<MTL::SamplerState*>(sampler_state_raw(cfg[0], cfg[1])), cap.slot);
+        } else if (cap.kind == detail::CaptureKind::Accel) {
+            detail::AccelRec* rec;
+            std::memcpy(&rec, base + cap.closure_off, sizeof rec);
+            enc->setAccelerationStructure(
+                static_cast<MTL::AccelerationStructure*>(rec->mtl), cap.slot);
         } else {
             std::memcpy(consts.data() + cap.const_off, base + cap.closure_off, cap.size);
         }

@@ -120,6 +120,9 @@ const std::map<std::string, TypeInfo> TYPES = {
     {"float2x2", {"float2x2", 16, 8}},
     {"float3x3", {"float3x3", 48, 16}},
     {"float4x4", {"float4x4", 64, 16}},
+    // ray tracing PODs, mirrored as sm_ray/sm_hit in the RT preamble
+    {"ray", {"sm_ray", 48, 16}},
+    {"hit", {"sm_hit", 24, 8}},
 };
 
 bool isVectorName(const std::string& t) {
@@ -139,7 +142,7 @@ struct RecordInfo {
 struct Capture {
     std::string name;
     const ValueDecl* decl = nullptr;
-    enum Kind { Buffer, Scalar, Texture, Sampler } kind = Scalar;
+    enum Kind { Buffer, Scalar, Texture, Sampler, Accel } kind = Scalar;
     std::string msl;  // scalar type / buffer element
     unsigned size = 0, align = 0, closureOff = 0, slot = 0, constOff = 0, access = 0;
     bool sampled = false, read = false, written = false;
@@ -171,6 +174,7 @@ public:
     std::map<std::string, RecordInfo> records;
     std::vector<std::string> order;
     bool geomUsed = false;  // emit the deterministic geometry preamble?
+    bool rtUsed = false;    // emit the ray tracing bridge + include?
 
     explicit Types(ASTContext& c) : ctx(c) {}
 
@@ -217,6 +221,9 @@ public:
         if (t == "atomic")
             fail(ctx, loc, "sm::atomic only works as a buffer or sm::shared "
                            "element type");
+        if (t == "accel")
+            fail(ctx, loc, "sm::accel can only be a directly captured variable "
+                           "of a compute kernel");
         if (const auto* rd = qt.getCanonicalType()->getAsCXXRecordDecl())
             return record(rd, loc);
         fail(ctx, loc, "unsupported type '" + pretty + "' in GPU kernel");
@@ -353,6 +360,22 @@ const char* GEOM_PREAMBLE =
     "inline float4x4 sm_mul(float4x4 a, float4x4 b) { return float4x4(sm_mul(a, b[0]), sm_mul(a, b[1]), sm_mul(a, b[2]), sm_mul(a, b[3])); }\n"
     "template <typename T>\n"
     "inline T sm_mix(T a, T b, float t) { return a + (b - a) * t; }\n";
+
+const char* RT_PREAMBLE =
+    "// ray tracing bridge: sm::ray / sm::hit mirrors + the intersector call\n"
+    "struct sm_ray { float3 origin; float3 direction; float min_t; float max_t; };\n"
+    "struct sm_hit { float distance; float2 bary; uint primitive; uint valid; };\n"
+    "inline sm_hit sm_intersect(metal::raytracing::primitive_acceleration_structure as, sm_ray r) {\n"
+    "    metal::raytracing::ray mr(r.origin, r.direction, r.min_t, r.max_t);\n"
+    "    metal::raytracing::intersector<metal::raytracing::triangle_data> it;\n"
+    "    auto res = it.intersect(mr, as);\n"
+    "    sm_hit h;\n"
+    "    h.valid = res.type == metal::raytracing::intersection_type::triangle ? 1u : 0u;\n"
+    "    h.distance = res.distance;\n"
+    "    h.bary = res.triangle_barycentric_coord;\n"
+    "    h.primitive = res.primitive_id;\n"
+    "    return h;\n"
+    "}\n";
 
 constexpr const char* CONSTS_VAR = "sm_c";
 
@@ -611,6 +634,14 @@ std::string Transpiler::memberCall(const CXXMemberCallExpr* e) {
     if (bt == "tg") {
         if (method == "barrier") return "threadgroup_barrier(mem_flags::mem_threadgroup)";
         err(e, "sm::tg has no GPU method '" + method + "'");
+    }
+    if (bt == "accel") {
+        if (method != "intersect")
+            err(e, "sm::accel has no GPU method '" + method + "'");
+        if (e->getNumArgs() != 1)
+            err(e, "intersect() takes exactly one sm::ray");
+        types.rtUsed = true;
+        return "sm_intersect(" + expr(obj) + ", " + expr(e->getArg(0)) + ")";
     }
     if (bt == "atomic") {
         static const std::map<std::string, std::string> ATOMIC_FNS = {
@@ -873,7 +904,8 @@ std::string Transpiler::emit() {
         if (c.kind == Capture::Scalar) scalars.push_back(&c);
         else if (c.kind == Capture::Buffer) buffers.push_back(&c);
         else if (c.kind == Capture::Texture) textures.push_back(&c);
-        else samplers.push_back(&c);
+        else if (c.kind == Capture::Sampler) samplers.push_back(&c);
+        // Accel captures are emitted separately below.
     }
     std::string constsTy = "Consts_" + k.entry;
     std::string out;
@@ -904,6 +936,14 @@ std::string Transpiler::emit() {
     for (Capture* c : samplers)
         params.push_back("sampler " + c->name + " [[sampler(" +
                          std::to_string(c->slot) + ")]]");
+    for (Capture& c : k.caps) {
+        if (c.kind != Capture::Accel) continue;
+        if (k.stageKind != "kernel")
+            throw ScanError{"'" + c.name + "': ray tracing captures are "
+                            "compute-kernel-only for now"};
+        params.push_back("metal::raytracing::primitive_acceleration_structure " +
+                         c.name + " [[buffer(" + std::to_string(c.slot) + ")]]");
+    }
     if (!scalars.empty())
         params.push_back("constant " + constsTy + "& " + CONSTS_VAR + " [[buffer(" +
                          std::to_string(k.constSlot) + ")]]");
@@ -1018,6 +1058,9 @@ struct Scan {
                 cap.kind = Capture::Sampler;
                 cap.size = 8;
                 cap.align = 4;
+            } else if (cn == "accel") {
+                cap.kind = Capture::Accel;
+                cap.size = cap.align = 8;
             } else {
                 cap.kind = Capture::Scalar;
                 TypeInfo ti = types.info(qt, lam->getBeginLoc());
@@ -1044,6 +1087,7 @@ struct Scan {
         unsigned nBuf = 0, nTex = 0, nSamp = 0;
         for (Capture& c : st.caps) {
             if (c.kind == Capture::Buffer) c.slot = nBuf++;
+            else if (c.kind == Capture::Accel) c.slot = nBuf++;  // shares the buffer table
             else if (c.kind == Capture::Texture) c.slot = nTex++;
             else if (c.kind == Capture::Sampler) c.slot = nSamp++;
             else {
@@ -1204,6 +1248,7 @@ const char* capKindName(Capture::Kind k) {
         case Capture::Scalar: return "Scalar";
         case Capture::Texture: return "Texture";
         case Capture::Sampler: return "Sampler";
+        case Capture::Accel: return "Accel";
     }
     return "?";
 }
@@ -1263,9 +1308,11 @@ void emitOutputs(Scan& scan) {
         bodies.push_back(t.emit());
     }
 
-    std::string metal =
-        "// generated by sisome-scan — do not edit\n#include <metal_stdlib>\n"
-        "using namespace metal;\n\n";
+    std::string metal = "// generated by sisome-scan — do not edit\n"
+                        "#include <metal_stdlib>\n";
+    if (scan.types.rtUsed) metal += "#include <metal_raytracing>\n";
+    metal += "using namespace metal;\n\n";
+    if (scan.types.rtUsed) metal += std::string(RT_PREAMBLE) + "\n";
     if (scan.types.geomUsed) metal += std::string(GEOM_PREAMBLE) + "\n";
     for (const std::string& name : scan.types.order)
         metal += scan.types.mslDef(name) + "\n\n";
