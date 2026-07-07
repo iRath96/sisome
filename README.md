@@ -2,16 +2,22 @@
 
 > **Note:** This project was built by [Claude](https://claude.com) (Claude
 > Fable 5, via Claude Code) — the design, the scanners, the runtime, the
-> examples, the tests, this README, and the galaxy render below — working
+> examples, the tests, this README, and the renders below — working
 > from a human's idea and direction. Expect both the strengths and the blind
 > spots of AI-written code, and read it with the same care as any other
 > dependency.
 
-![A 16,384-body galaxy — physics, rendering, and bloom in one C++ file](docs/galaxy.png)
+<p align="center">
+  <img src="docs/galaxy.png" width="60%" alt="A 16,384-body galaxy simulated and rendered by examples/galaxy"/>
+  <img src="docs/cornell.png" width="37.4%" alt="A path-traced Cornell box rendered by examples/pathtrace"/>
+</p>
 
-*16,384 stars under mutual gravity: threadgroup-tiled physics, instanced
-sprites, HDR bloom — [one C++ file](examples/galaxy/main.cpp) that verifies
-its own physics bit-for-bit against the CPU at startup.*
+*Left: [16,384 stars](examples/galaxy/main.cpp) under mutual gravity —
+threadgroup-tiled physics, instanced sprites, HDR bloom — verifying its own
+physics bit-for-bit against the CPU at startup. Right: a
+[progressive path tracer](examples/pathtrace/main.cpp) using hardware ray
+tracing from an ordinary kernel, cross-checked against a CPU BVH running the
+identical closure. Each is one C++ file.*
 
 GPU compute in one C++ file. Kernels are lambdas; captured variables become
 GPU bindings automatically:
