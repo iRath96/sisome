@@ -664,8 +664,8 @@ MTL::Texture* device::Impl::depth_for(uint w, uint h) {
 
 void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
                       detail::TexRec* target, std::size_t n, float4 clear,
-                      detail::BufRec* indices, blend b) {
-    if (n == 0) return;
+                      detail::BufRec* indices, blend b, std::size_t instances) {
+    if (n == 0 || instances == 0) return;
     Pool pool;
 
     StageView vs = view_of(d->vs), fs = view_of(d->fs);
@@ -793,9 +793,11 @@ void device::draw_raw(const detail::PipelineDesc* d, const void* vclosure, const
     if (indices) {
         enc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(n),
                                    MTL::IndexTypeUInt32,
-                                   static_cast<MTL::Buffer*>(indices->mtl), 0);
+                                   static_cast<MTL::Buffer*>(indices->mtl), 0,
+                                   NS::UInteger(instances));
     } else {
-        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(n));
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(n),
+                            NS::UInteger(instances));
     }
     enc->endEncoding();
 

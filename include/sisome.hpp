@@ -514,7 +514,7 @@ public:
     template <class VF, class FF>
     void draw(const pipeline_handle<VF, FF>& p, texture2d target, std::size_t vertex_count,
               float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f}, blend b = blend::none) {
-        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear, nullptr, b);
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertex_count, clear, nullptr, b, 1);
     }
 
     // Indexed variant: the vertex lambda's parameter is the fetched index.
@@ -522,7 +522,17 @@ public:
     void draw_indexed(const pipeline_handle<VF, FF>& p, texture2d target, buffer<uint> indices,
                       std::size_t index_count, float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f},
                       blend b = blend::none) {
-        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, index_count, clear, indices.rec_, b);
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, index_count, clear, indices.rec_, b, 1);
+    }
+
+    // Instanced variant: the vertex lambda takes (sm::uint vid, sm::uint iid).
+    template <class VF, class FF>
+    void draw_instanced(const pipeline_handle<VF, FF>& p, texture2d target,
+                        std::size_t vertices_per_instance, std::size_t instances,
+                        float4 clear = float4{0.0f, 0.0f, 0.0f, 1.0f},
+                        blend b = blend::none) {
+        draw_raw(p.desc, &p.vfn, &p.ffn, target.rec_, vertices_per_instance, clear,
+                 nullptr, b, instances);
     }
 
     // Runs the identical closure on the CPU — single-source debugging.
@@ -550,7 +560,7 @@ private:
     void dispatch_raw(const detail::KernelDesc* d, const void* closure, std::size_t n);
     void draw_raw(const detail::PipelineDesc* d, const void* vclosure, const void* fclosure,
                   detail::TexRec* target, std::size_t count, float4 clear,
-                  detail::BufRec* indices, blend b);
+                  detail::BufRec* indices, blend b, std::size_t instances);
     // Scale-blits a texture onto a CAMetalDrawable via an internal compute
     // kernel (compiled from source at first use) and presents it.
     void present_raw(detail::TexRec* src, void* drawable_texture, void* drawable);

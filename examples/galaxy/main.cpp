@@ -154,9 +154,7 @@ int main() {
 
         float size = 0.011f, aspect = float(H) / float(W);
         auto sprites = dev.pipeline(
-            [=](sm::uint vid) -> Varyings {
-                sm::uint star = vid / 3u;
-                sm::uint corner = vid - star * 3u;
+            [=](sm::uint corner, sm::uint star) -> Varyings {
                 sm::float4 P = pd[star];
                 sm::float4 clip = mvp * sm::float4{P.x, P.y, P.z, 1.0f};
                 float cx = corner == 1u ? 1.732f : (corner == 2u ? -1.732f : 0.0f);
@@ -176,8 +174,8 @@ int main() {
                 a = a * a * 0.8f;
                 return sm::float4{in.tint.x * a, in.tint.y * a, in.tint.z * a, 1.0f};
             });
-        dev.draw(sprites, target, std::size_t(N) * 3,
-                 sm::float4{0.010f, 0.012f, 0.022f, 1.0f}, sm::blend::additive);
+        dev.draw_instanced(sprites, target, 3, N,
+                           sm::float4{0.010f, 0.012f, 0.022f, 1.0f}, sm::blend::additive);
         win.present(dev, target);
 
         if (win.key('r')) {

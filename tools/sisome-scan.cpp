@@ -125,6 +125,8 @@ struct Stage {
     std::vector<Capture> caps;
     const ParmVarDecl* param = nullptr;
     std::string paramName;
+    const ParmVarDecl* param2 = nullptr;  // vertex stages: [[instance_id]]
+    std::string param2Name;
     const Stmt* body = nullptr;
 };
 
@@ -347,6 +349,7 @@ struct Transpiler {
                 if (cap.kind == Capture::Texture) texCaps[cap.decl] = &cap;
             }
             names[stage->param] = stage->paramName;
+            if (stage->param2) names[stage->param2] = stage->param2Name;
         }
         for (auto& [d, n] : params) names[d] = n;
         for (auto& [d, n] : names) known.insert(d);
@@ -879,6 +882,9 @@ std::string Transpiler::emit() {
         params.push_back("uint " + k.paramName + " [[thread_position_in_grid]]");
         sig = "kernel void " + k.entry + "(";
     } else if (k.stageKind == "vertex") {
+        if (k.param2)
+            params.insert(params.begin(),
+                          "uint " + k.param2Name + " [[instance_id]]");
         params.insert(params.begin(), "uint " + k.paramName + " [[vertex_id]]");
         sig = "vertex " + k.varyings + " " + k.entry + "(";
     } else {
@@ -1090,11 +1096,13 @@ struct Scan {
         unsigned line = lineOf(call->getBeginLoc());
 
         const CXXMethodDecl* vop = vlam->getCallOperator();
-        if (vop->getNumParams() != 1 ||
-            types.canon(vop->getParamDecl(0)->getType()) != "uint")
+        bool paramsOk = (vop->getNumParams() == 1 || vop->getNumParams() == 2);
+        for (unsigned i = 0; paramsOk && i < vop->getNumParams(); ++i)
+            paramsOk = types.canon(vop->getParamDecl(i)->getType()) == "uint";
+        if (!paramsOk)
             fail(ctx, vlam->getBeginLoc(),
-                 "vertex lambda must take exactly one sm::uint parameter (the "
-                 "vertex index)");
+                 "vertex lambda must take one sm::uint parameter (the vertex "
+                 "index), or two for instanced drawing (vertex, instance)");
         std::string varyings = types.canon(vop->getReturnType());
         types.info(vop->getReturnType(), vlam->getBeginLoc());
         if (!types.records.count(varyings))
@@ -1122,6 +1130,11 @@ struct Scan {
         PipelineInfo p;
         p.vs = makeStage(vlam, "vertex", "sm_v_" + stem + "_" + std::to_string(line),
                          call);
+        if (vop->getNumParams() == 2) {
+            p.vs.param2 = vop->getParamDecl(1);
+            p.vs.param2Name = p.vs.param2->getNameAsString().empty()
+                                  ? "iid" : p.vs.param2->getNameAsString();
+        }
         p.fs = makeStage(flam, "fragment",
                          "sm_f_" + stem + "_" + std::to_string(line), call);
         p.vs.varyings = p.fs.varyings = varyings;

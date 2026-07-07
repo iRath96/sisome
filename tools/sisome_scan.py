@@ -555,11 +555,13 @@ def analyze_pipeline(call, source_base):
     line = call["range"]["begin"]["line"]
     stem = stem_of(source_base)
 
-    # vertex: (sm::uint vid) -> Varyings
+    # vertex: (sm::uint vid [, sm::uint iid]) -> Varyings
     v_caps, v_params, v_body, v_method = analyze_closure(lams[0])
-    if len(v_params) != 1 or TS.canon(v_params[0]["type"]["qualType"]) != "uint":
-        raise ScanError("vertex lambda must take exactly one sm::uint parameter "
-                        "(the vertex index)", lams[0])
+    if len(v_params) not in (1, 2) or \
+            any(TS.canon(pp["type"]["qualType"]) != "uint" for pp in v_params):
+        raise ScanError("vertex lambda must take one sm::uint parameter (the "
+                        "vertex index), or two for instanced drawing "
+                        "(vertex, instance)", lams[0])
     v_ret = return_type(v_method)
     varyings = TS.canon(v_ret)
     TS.info(v_ret, lams[0])  # registers/validates the record
@@ -581,6 +583,9 @@ def analyze_pipeline(call, source_base):
 
     vs = make_stage(lams[0], v_caps, v_params, v_body, "vertex",
                     f"sm_v_{stem}_{line}", source_base, call)
+    if len(v_params) == 2:
+        vs["param2_id"] = v_params[1]["id"]
+        vs["param2_name"] = v_params[1].get("name", "iid")
     fs = make_stage(lams[1], f_caps, f_params, f_body, "fragment",
                     f"sm_f_{stem}_{line}", source_base, call)
     vs["varyings"] = fs["varyings"] = varyings
@@ -664,6 +669,8 @@ class Transpiler:
             self.buffer_ids = {c["decl_id"] for c in kernel["captures"] if c["kind"] == "buffer"}
             self.names = {c["decl_id"]: c["name"] for c in kernel["captures"]}
             self.names[kernel["param_id"]] = kernel["param_name"]
+            if kernel.get("param2_id"):
+                self.names[kernel["param2_id"]] = kernel["param2_name"]
         for pid, pname in params:
             self.names[pid] = pname
         self.known = set(self.names)  # grows as locals are declared
@@ -1054,6 +1061,8 @@ class Transpiler:
             params.append(f"uint {k['param_name']} [[thread_position_in_grid]]")
             sig = f"kernel void {k['entry']}("
         elif stage == "vertex":
+            if k.get("param2_id"):
+                params.insert(0, f"uint {k['param2_name']} [[instance_id]]")
             params.insert(0, f"uint {k['param_name']} [[vertex_id]]")
             sig = f"vertex {k['varyings']} {k['entry']}("
         else:
