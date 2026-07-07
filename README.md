@@ -1,5 +1,12 @@
 # SiSoMe — Single-Source Metal
 
+> **Note:** This project was built by [Claude](https://claude.com) (Claude
+> Fable 5, via Claude Code) — the design, the scanners, the runtime, the
+> examples, the tests, this README, and the galaxy render below — working
+> from a human's idea and direction. Expect both the strengths and the blind
+> spots of AI-written code, and read it with the same care as any other
+> dependency.
+
 ![A 16,384-body galaxy — physics, rendering, and bloom in one C++ file](docs/galaxy.png)
 
 *16,384 stars under mutual gravity: threadgroup-tiled physics, instanced
